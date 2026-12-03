@@ -1,4 +1,4 @@
-#include "Generation/Courtyard/Layout/CourtyardRoomShapes.h"
+﻿#include "Generation/Courtyard/Layout/CourtyardRoomShapes.h"
 
 namespace
 {
@@ -213,9 +213,9 @@ int32 UCourtyardRoomShapes::RemovePlainRectangularRooms(FCourtyardPlan& Plan, co
             for (const auto P : Cells)
             {
                 bool Full = true;
-                for (int32 X = 0; X < 4 && Full; ++X)
+                for (int32 X = 0; X < 3 && Full; ++X)
                 {
-                    for (int32 Y = 0; Y < 4; ++Y)
+                    for (int32 Y = 0; Y < 3; ++Y)
                     {
                         Full &= Cells.Contains(P + FIntPoint(X, Y));
                     }
@@ -261,9 +261,10 @@ int32 UCourtyardRoomShapes::RemovePlainRectangularRooms(FCourtyardPlan& Plan, co
             ExpandOutside();
         }
         bool NodeChanged = false;
-        // 穴埋めでできた四角い広場には、外へ開いた幅2セルの切り欠きを入れる。
+        // 3×3以上の見通せる広場を、外へ開いた切り欠きで細いL/U字の輪郭へ戻す。
+        // 既存の幅1～2セルの帯は対象外。入口・開始・ゴールを残し、削除後の室内接続も確認する。
         // 床のない島を部屋の中に作るのではなく、壁の輪郭そのものをL/U字へ戻す。
-        for (int32 Pass = 0; Pass < 2 && BroadCount(Floor) > 0; ++Pass)
+        for (int32 Pass = 0; Pass < 8 && BroadCount(Floor) > 0; ++Pass)
         {
             TSet<FIntPoint> Protected{Plan.StartCell, Plan.GoalCell};
             Protected.Append(ProtectedCells);
@@ -285,9 +286,9 @@ int32 UCourtyardRoomShapes::RemovePlainRectangularRooms(FCourtyardPlan& Plan, co
                 const bool AlongX = Inward.X != 0;
                 const int32 Length = AlongX ? Node.Size.X : Node.Size.Y;
                 const int32 SideLength = AlongX ? Node.Size.Y : Node.Size.X;
-                for (int32 Offset = 1; Offset + 2 < SideLength; ++Offset)
+                for (int32 Offset = 0; Offset + 1 < SideLength; ++Offset)
                 {
-                    for (int32 Depth = 2; Depth <= FMath::Min(4, Length - 2); ++Depth)
+                    for (int32 Depth = 1; Depth <= FMath::Min(4, Length - 1); ++Depth)
                     {
                         TArray<FIntPoint> Remove;
                         bool Safe = true;
@@ -338,7 +339,7 @@ int32 UCourtyardRoomShapes::RemovePlainRectangularRooms(FCourtyardPlan& Plan, co
                             continue;
                         }
                         const int32 Broad = BroadCount(Candidate);
-                        if (Broad < BestBroad || (Broad == BestBroad && !Best.IsEmpty() && Remove.Num() > Best.Num()))
+                        if (Broad < BestBroad || (Broad == BestBroad && !Best.IsEmpty() && Remove.Num() < Best.Num()))
                         {
                             BestBroad = Broad;
                             Best = MoveTemp(Remove);
@@ -367,4 +368,21 @@ int32 UCourtyardRoomShapes::RemovePlainRectangularRooms(FCourtyardPlan& Plan, co
         Changed += NodeChanged;
     }
     return Changed;
+}
+
+bool UCourtyardRoomShapes::CanUseSmallRoomApproachCell(const TArray<FCourtyardNode>& Rooms, FIntPoint Cell)
+{
+    for (const auto& Room : Rooms)
+    {
+        if (Room.Size == FIntPoint(1, 1) && Room.FloorCells.Num() == 1)
+        {
+            const FIntPoint Delta = Cell - Room.FloorCells[0];
+            // 角を空けることで、上下左右の入口セルは曲がり・分岐のない直線になる。
+            if (FMath::Abs(Delta.X) == 1 && FMath::Abs(Delta.Y) == 1)
+            {
+                return false;
+            }
+        }
+    }
+    return true;
 }
