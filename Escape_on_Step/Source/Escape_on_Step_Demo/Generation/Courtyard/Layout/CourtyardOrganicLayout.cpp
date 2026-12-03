@@ -1,4 +1,4 @@
-#include "Generation/Courtyard/Layout/CourtyardRoomShapes.h"
+﻿#include "Generation/Courtyard/Layout/CourtyardRoomShapes.h"
 /**
  * 中庭ステージの配置データを生成する。ここではメッシュやActorを生成しない。
  * 読み始める場所: BuildOrganicCourtyardPlan の番号付きコメント。
@@ -18,40 +18,44 @@ namespace CourtyardOrganic
  * 既存の出入口からマンハッタン距離2未満の候補を避け、同じ場所への接続集中を抑える。
  */
     TArray<FPort> FindAvailableRoomPorts(const FCourtyardNode& Room,
-        // 床セルから所属部屋を引く表（Owners）をキーで値を引く表として引数で受け取る。元の値を参照し、コピーしない。
         const TMap<FIntPoint, int32>& Owners,
-        // 部屋ごとの使用済み入口（Used）を配列として引数で受け取る。元の値を参照し、コピーしない。
-        const TArray<FIntPoint>& Used)
+        const TArray<FIntPoint>& Used,
+        const TSet<FIntPoint>& Roads)
     {
-        // この検査や計算の結果（Result）を配列として宣言する。
         TArray<FPort> Result;
-        for (auto P : Room.FloorCells)
+        const bool bSingleCellRoom = Room.Size == FIntPoint(1, 1) && Room.FloorCells.Num() == 1;
+
+        for (const FIntPoint P : Room.FloorCells)
         {
-            bool Separate = true;
-            for (auto U : Used)
+            bool bSeparate = true;
+
+            // 1セル部屋は同じ室内セルから別の面に接続する。通常部屋の入口間隔は維持する。
+            if (!bSingleCellRoom)
             {
-                // 「符号を取り除いた絶対値を求める（引数：PのX成分からUのX成分を引いた値）と符号を取り除いた絶対値を求める（引数：PのY成分からUのY成分を引いた値）の和が2より小さい」に当てはまる場合だけ、続く文を実行する。
-                if (FMath::Abs(P.X - U.X) + FMath::Abs(P.Y - U.Y) < 2)
+                for (const FIntPoint U : Used)
                 {
-                    Separate = false;
-                    break;
+                    if (FMath::Abs(P.X - U.X) + FMath::Abs(P.Y - U.Y) < 2)
+                    {
+                        bSeparate = false;
+                        break;
+                    }
                 }
             }
-            if (!Separate)
+            if (!bSeparate)
             {
                 continue;
             }
-            for (int32 D = 0; D < 4; ++D)
+
+            for (int32 Direction = 0; Direction < 4; ++Direction)
             {
-                // 「「床セルから所属部屋を引く表（Owners）で、指定値が登録されているか調べる（引数：Pと東・北・西・南の移動差分（Steps）の「D」に対応する要素の和）」が成立しない」に当てはまる場合だけ、続く文を実行する。
-                if (!Owners.Contains(P + Steps[D]))
+                const FIntPoint Outside = P + Steps[Direction];
+                // 既に通路がある面を再利用しても出口は増えないため、1セル部屋では除外する。
+                if (!Owners.Contains(Outside) && (!bSingleCellRoom || !Roads.Contains(Outside)))
                 {
-                    // この検査や計算の結果（Result）で、要素または対応関係を末尾へ追加する（引数：{P, P + Steps[D], D}）。
-                    Result.Add({P, P + Steps[D], D});
+                    Result.Add({P, Outside, Direction});
                 }
             }
         }
-        // この検査や計算の結果（Result）を呼び出し元へ返す。
         return Result;
     }
 
@@ -79,10 +83,16 @@ namespace CourtyardOrganic
         FRoute& Out)
     {
         // 開始側の入口候補（Starts）を右辺から自動判定した型として用意し、既存入口から離れた外周の入口候補を集める（引数：部屋の一覧（Rooms）の「A」に対応する要素、床セルから所属部屋を引く表（Owners）、部屋ごとの使用済み入口（Used）の「A」に対応する要素）で初期化する。
-        const auto Starts = FindAvailableRoomPorts(Rooms[A], Owners, Used[A]),
+        auto Starts = FindAvailableRoomPorts(Rooms[A], Owners, Used[A], Roads),
                    // 到達側の候補または末端数（Ends）を、既存入口から離れた外周の入口候補を集める（引数：部屋の一覧（Rooms）の「B」に対応する要素、床セルから所属部屋を引く表（Owners）、部屋ごとの使用済み入口（Used）の「B」に対応する要素）に設定する。
-                   Ends = FindAvailableRoomPorts(Rooms[B], Owners, Used[B]);
+                   Ends = FindAvailableRoomPorts(Rooms[B], Owners, Used[B], Roads);
         // 「「開始側の入口候補（Starts）で、空かを調べる」または「到達側の候補または末端数（Ends）で、空かを調べる」」に当てはまる場合だけ、続く文を実行する。
+        const auto InvalidApproach = [&](const FPort& Port)
+        {
+            return !UCourtyardRoomShapes::CanUseSmallRoomApproachCell(Rooms, Port.Outside);
+        };
+        Starts.RemoveAll(InvalidApproach);
+        Ends.RemoveAll(InvalidApproach);
         if (Starts.IsEmpty() || Ends.IsEmpty())
         {
             return false;
@@ -185,7 +195,8 @@ namespace CourtyardOrganic
                 // Q（Q）を右辺から自動判定した型として用意し、Pと隣接セルへ進む差分（Step）の和で初期化する。
                 const auto Q = P + Step;
                 // 「「「Inside(Q)」が成立しない」または「床セルから所属部屋を引く表（Owners）で、指定値が登録されているか調べる（引数：Q）」」に当てはまる場合だけ、続く文を実行する。
-                if (!Inside(Q) || Owners.Contains(Q))
+                if (!Inside(Q) || Owners.Contains(Q) ||
+                    !UCourtyardRoomShapes::CanUseSmallRoomApproachCell(Rooms, Q))
                 {
                     continue;
                 }
@@ -1002,6 +1013,7 @@ bool UCourtyardLayoutLibrary::ValidateOrganicCourtyardPlan(
             return Fail(TEXT("Invalid organic room"));
         }
         // Exits（Exits）を重複しない集合として宣言する。
+        const bool bSingleCellRoom = N.Size == FIntPoint(1, 1) && N.FloorCells.Num() == 1;
         TSet<FIntPoint> Exits;
         for (auto P : N.FloorCells)
         {
@@ -1019,7 +1031,8 @@ bool UCourtyardLayoutLibrary::ValidateOrganicCourtyardPlan(
                 if (Roads.Contains(P + Step))
                 {
                     // Exitsで、要素または対応関係を末尾へ追加する（引数：P）。
-                    Exits.Add(P);
+                    // 1セル部屋は室外セルで出口を区別し、異なる2面以上への接続を要求する。
+                    Exits.Add(bSingleCellRoom ? P + Step : P);
                 }
             }
         }

@@ -1,4 +1,4 @@
-#include "Generation/Courtyard/Layout/CourtyardBlueprintQueries.h"
+﻿#include "Generation/Courtyard/Layout/CourtyardBlueprintQueries.h"
 #include "Generation/Courtyard/Layout/CourtyardEntranceLayout.h"
 #include "Generation/Courtyard/Layout/CourtyardOrganicSearch.h"
 #include "HAL/PlatformTime.h"
@@ -172,8 +172,19 @@ TArray<FCourtyardLink> UCourtyardBlueprintQueries::FindEntranceCandidates(
     Candidates.Reserve(Selections.Num());
 
     // C++形式の候補を元の順番で読む。順番を変えると同じ乱数でも抽選結果が変わるため保持する。
+    TMap<int32, int32> NodeFloorCounts;
+    for (const auto& Cell : Cells)if(Cell.NodeId >= 0)++NodeFloorCounts.FindOrAdd(Cell.NodeId);
+    TArray<FIntPoint> SmallRoomCells;
+    for (const auto& Cell : Cells)
+        if(Cell.NodeId >= 0 && NodeFloorCounts.FindChecked(Cell.NodeId) == 1)SmallRoomCells.Add(Cell.Position);
     for (const FCourtyardEntranceSelection& Selection : Selections)
     {
+        bool bTouchesSmallRoom = false;
+        for (const FIntPoint Cell : Selection.Cells)
+            for (const FIntPoint Small : SmallRoomCells)
+                bTouchesSmallRoom |= FMath::Abs(Cell.X-Small.X)+FMath::Abs(Cell.Y-Small.Y) <= 2;
+        if (bTouchesSmallRoom)continue;
+
         // 1候補分のBP向け構造体を既定値で作る。
         FCourtyardLink Candidate;
         // 候補の各項目をまとめて設定する。特殊な項目の扱いは個別の説明を参照。
