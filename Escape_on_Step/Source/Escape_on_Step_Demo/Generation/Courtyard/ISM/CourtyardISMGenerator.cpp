@@ -1,4 +1,4 @@
-#include "Generation/Courtyard/ISM/CourtyardISMGenerator.h"
+﻿#include "Generation/Courtyard/ISM/CourtyardISMGenerator.h"
 #include "Generation/Courtyard/Layout/CourtyardRoomShapes.h"
 #include "Generation/Courtyard/Layout/CourtyardWallRegions.h"
 #include "Components/CapsuleComponent.h"
@@ -119,6 +119,45 @@ TSoftObjectPtr<UWorld> ACourtyardISMGenerator::SelectPortalForNode_Implementatio
 {
 	// BPで選択処理を用意するまでは従来のトンネルを使用
 	return DefaultFacade;
+}
+
+float ACourtyardISMGenerator::CourtyardCellRandom(FIntPoint Cell, int32 Salt) const
+{
+    FRandomStream Choice(HashCombineFast(HashCombineFast(GetTypeHash(Cell), uint32(Plan.Seed)), uint32(Salt)));
+    return Choice.FRand();
+}
+
+TSoftObjectPtr<UWorld> ACourtyardISMGenerator::GetNarrowAlleyBaseFacade(const TSoftObjectPtr<UWorld>& DefaultFacade) const
+{
+    if (!NarrowAlleyBaseFacade.IsNull()) return NarrowAlleyBaseFacade;
+    return Theme && !Theme->Facades.IsEmpty() ? Theme->Facades[0] : DefaultFacade;
+}
+
+TSoftObjectPtr<UWorld> ACourtyardISMGenerator::GetNarrowAlleyAlternateFacade(
+    FIntPoint Cell, int32 Direction, const TSoftObjectPtr<UWorld>& BaseFacade) const
+{
+    TArray<TSoftObjectPtr<UWorld>> Alternatives;
+    if (Theme)
+    {
+        for (const auto& Level : Theme->Facades)
+            if (!Level.IsNull() && Level != BaseFacade) Alternatives.Add(Level);
+    }
+    if (Alternatives.IsEmpty()) return BaseFacade;
+    const int32 Index = FMath::Min(int32(CourtyardCellRandom(Cell, 7121 + Direction) * Alternatives.Num()), Alternatives.Num() - 1);
+    return Alternatives[Index];
+}
+
+TSoftObjectPtr<UWorld> ACourtyardISMGenerator::SelectNarrowAlleyFacade_Implementation(
+    FIntPoint Cell, int32 Direction, const TSoftObjectPtr<UWorld>& DefaultFacade)
+{
+    const auto Base = GetNarrowAlleyBaseFacade(DefaultFacade);
+    return CourtyardCellRandom(Cell, 4211 + Direction) < NarrowAlleyAlternateChance
+        ? GetNarrowAlleyAlternateFacade(Cell, Direction, Base) : Base;
+}
+
+bool ACourtyardISMGenerator::ShouldUseDoubleTunnel_Implementation(FIntPoint StartCell, int32 FromNode, int32 ToNode)
+{
+    return CourtyardCellRandom(StartCell, 19721) < DoubleTunnelChance;
 }
 
 /** 失敗状態と理由を記録し、プレイヤーの移動制限・暗転を解除する。 */
@@ -334,23 +373,26 @@ bool ACourtyardISMGenerator::RenderCourtyardISMPlan(const FCourtyardPlan& NewPla
     bPrototypeRendering = true;
     // ISM生成中のプレイヤー移動を停止または復帰する（引数：true（成立・有効））。
     FreezePrototypePlayer(true);
-    for (const auto& Cell : Plan.Cells)
-    {
-        // 現在の床セルに、種別に合った床マテリアルを使う描画データを追加する。
-        AddSurface(Cell.Position,
-            // 床は生成ActorのローカルZ=0の高さへ配置する。
-            0,
-            // 屋内部屋以外は地面用材質を使う。トンネルにも滑らかな屋内床材を使わない。
-            Cell.Kind == ECourtyardCellKind::Room ? Theme->RoomMaterial : Theme->StreetMaterial);
-        // 「Cellの床の種別がECourtyardCellKind::Roomと等しい」に当てはまる場合だけ実行
-        //if (Cell.Kind == ECourtyardCellKind::Room)
-        //{
-        //    // 指定セルに床または天井の描画データを追加する
-        //    AddSurface(Cell.Position, 350.f * CellSize / 400.f, Theme->CeilingMaterial, true);
-        //}
-    }
+	if (bUseLargeGround)
+	{
+		// BPで共通床を配置する。配置がすんでから後続の描画へ進む
+		BuildLargeGround();
+	}
+	else
+	{
+		for (const auto& Cell : Plan.Cells)
+		{
+			// 現在の床セルに、種別に合った床マテリアルを使う描画データを追加する。
+			AddSurface(Cell.Position,
+				// 床は生成ActorのローカルZ=0の高さへ配置する。
+				0,
+				// 屋内部屋以外は地面用材質を使う。トンネルにも滑らかな屋内床材を使わない。
+				Cell.Kind == ECourtyardCellKind::Room ? Theme->RoomMaterial : Theme->StreetMaterial);
+		}
+	}
     // 各床セルの境界へ壁・出入口・通路などの部品配置を計画する。
     PlanModules();
+    if(bGenerationFailed)return false;
     // セル幅の開口の両端を実際の通路幅まで狭める。
     QueueEntranceJambs();
     for (const auto& Placement : ModulePlacements)
@@ -711,10 +753,22 @@ void ACourtyardISMGenerator::BuildNextBatch()
 void ACourtyardISMGenerator::PlanModules()
 {
     // BPによる抽選は残し、壁・入口へ渡すIDだけを実際につながった空間単位へ統一する。
-    const FCourtyardWallRegions Regions = bSeparateWallStylesWithTunnels
-        ? CourtyardWallRegions::Build(Plan, EntranceCells) : FCourtyardWallRegions();
+    const bool bHasSmallRooms = Plan.Nodes.ContainsByPredicate([](const FCourtyardNode& Node)
+    { return Node.Size==FIntPoint(1,1)&&Node.FloorCells.Num()==1; });
+    const FCourtyardWallRegions Regions = (bSeparateWallStylesWithTunnels || bHasSmallRooms)
+        ? CourtyardWallRegions::Build(Plan, EntranceCells,
+            [this](const FCourtyardLink& Tunnel)
+            { return ShouldUseDoubleTunnel(Tunnel.Cells[0], Tunnel.From, Tunnel.To); }) : FCourtyardWallRegions();
+    if(!Regions.Error.IsEmpty())
+    {
+        PrototypeFail(Regions.Error);
+        return;
+    }
     WallStyleOwners = Regions.StyleOwnerByCell;
     WallStyleRegionCount = Regions.RegionCount;
+    WallStyleDoubleTunnelCount = 0;
+    for (const auto& Pair : Regions.AddedTunnels)
+        if (Pair.Value.Cells.Num() == 2 && Pair.Key == Pair.Value.Cells[0]) ++WallStyleDoubleTunnelCount;
     WallStyleAddedTunnelCount = Regions.AddedTunnels.Num();
     const auto StyleOwner = [&](FIntPoint Position, int32 OriginalNodeId)
     {
@@ -841,7 +895,7 @@ void ACourtyardISMGenerator::PlanModules()
                 true,
                 // この行では「「First」が成立しない」または「RoadStart」を指定し、前後の行の計算・呼び出しへつなげる。
                 !First || RoadStart,	// 「Last」かつ「RoadEnd」。
-                Last && RoadEnd);
+                !Last || RoadEnd);
             // 「「First」かつ「RoadStart」」に当てはまる場合だけ、続く文を実行する。
             if (First && RoadStart)
             {
@@ -880,18 +934,32 @@ void ACourtyardISMGenerator::PlanModules()
             for (int32 D = 0; D < 4; ++D)
             {
                 // 「床セルの一覧または索引（Cells）で、指定値が登録されているか調べる（引数：Cのセル座標とCourtyardRenderStepsの「D」に対応する要素の和）」に当てはまる場合だけ、続く文を実行する。
-                if (Cells.Contains(C.Position + CourtyardRenderSteps[D]))
+                if (const auto Neighbor = Cells.Find(C.Position + CourtyardRenderSteps[D]))
                 {
+                    const bool bSingleRoom = Plan.Nodes.IsValidIndex(C.NodeId) &&
+                        Plan.Nodes[C.NodeId].Size == FIntPoint(1, 1) &&
+                        Plan.Nodes[C.NodeId].FloorCells.Num() == 1;
+                    // 接続辺を丸ごと省かず、小部屋自身のLow開口モデルで四辺の輪郭を保つ。
+                    // 実トンネルの端には後段の共通処理が開口を置くため、二重配置を避ける。
+                    if (bSingleRoom && (*Neighbor)->Kind != ECourtyardCellKind::Tunnel &&
+                        !Regions.AddedTunnels.Contains((*Neighbor)->Position))
+                    {
+                        const auto DefaultPortal = Theme->Portals[Random.RandRange(0, Theme->Portals.Num() - 1)];
+                        Boundary(C.Position, D, SelectPortalForNode(C.NodeId, DefaultPortal));
+                    }
                     continue;
                 }
                 // 配置する部品レベル（Level）を右辺から自動判定した型として用意し、で初期化する。
-                const auto Level =
+                auto Level =
                     // 現在セルが屋内部屋の床かどうかで、外周に使う壁部品を選ぶ。
                     C.Kind == ECourtyardCellKind::Room
                         // 屋内部屋なら、テーマの屋内用外壁・扉部品を選ぶ。
 						// : ThemeのFacadesの「再現可能な乱数生成器（Random）で、
 						// 指定範囲の整数をSeedに従って抽選する
                         ? Theme->RoomFacade : Theme->Facades[Random.RandRange(0, Theme->Facades.Num() - 1)];
+                // 所属部屋を持たない細道は基本壁をそろえ、一部だけ別候補へ置き換える。
+                if (C.NodeId == INDEX_NONE && C.Kind == ECourtyardCellKind::Street)
+                    Level = SelectNarrowAlleyFacade(C.Position, D, Level);
                 // 部屋単位の壁タイプをBPで反映してから配置する
 				const auto SelectedFacade = SelectFacadeForNode(StyleOwner(C.Position, C.NodeId), Level);
 				Boundary(C.Position, D, SelectedFacade);

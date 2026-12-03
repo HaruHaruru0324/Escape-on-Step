@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "CoreMinimal.h"
 #include "Generation/Courtyard/Layout/CourtyardLayout.h"
@@ -11,6 +11,10 @@ class ESCAPE_ON_STEP_DEMO_API UCourtyardRoomShapes : public UBlueprintFunctionLi
 {
     GENERATED_BODY()
 public:
+    /** 1セル小部屋の斜め隣を道に使わず、各入口の直線トンネル用セルを保護する。 */
+    UFUNCTION(BlueprintPure, Category = "Courtyard BP|Room Shape")
+    static bool CanUseSmallRoomApproachCell(const TArray<FCourtyardNode>& Rooms, FIntPoint Cell);
+
     /** 幅2セルの帯の一部だけを1セルに絞る。曲がり角と外接範囲を保ち、抽選用Streamは消費しない。 */
     UFUNCTION(BlueprintPure, Category = "Courtyard BP|Room Shape")
     static TArray<FIntPoint> MakeHybridRoomFloor(const TArray<FIntPoint>& OriginalFloor,

@@ -107,14 +107,14 @@ bool FCourtyardRoomShapesTest::RunTest(const FString&)
                 for (const auto P : Room.FloorCells)
                 {
                     bool Plain = true;
-                    for (int32 X = 0; X < 4; ++X)
+                    for (int32 X = 0; X < 3; ++X)
                     {
-                        for (int32 Y = 0; Y < 4; ++Y)
+                        for (int32 Y = 0; Y < 3; ++Y)
                         {
                             Plain &= RoomFloor.Contains(P + FIntPoint(X, Y));
                         }
                     }
-                    TestFalse(TEXT("No broad empty 4x4 square in a room"), Plain);
+                    TestFalse(TEXT("No broad empty 3x3 square in a room"), Plain);
                 }
             }
             TestTrue(TEXT("Filled layout retains valid connections and loops"), UCourtyardLayoutLibrary::ValidateOrganicCourtyardPlan(Plan, Error));
@@ -125,3 +125,4 @@ bool FCourtyardRoomShapesTest::RunTest(const FString&)
     return true;
 }
 #endif
+
