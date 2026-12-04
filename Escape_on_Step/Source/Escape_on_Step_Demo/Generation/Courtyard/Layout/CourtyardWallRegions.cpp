@@ -5,13 +5,52 @@ namespace
     const FIntPoint WallRegionSteps[] = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}};
 }
 
-FCourtyardWallRegions CourtyardWallRegions::Build(const FCourtyardPlan& Plan, const TSet<FIntPoint>& ProtectedCells)
+FCourtyardWallRegions CourtyardWallRegions::Build(const FCourtyardPlan& Plan, const TSet<FIntPoint>& ProtectedCells,
+    TFunction<bool(const FCourtyardLink&)> UseDoubleTunnel)
 {
     FCourtyardWallRegions Result;
     TMap<FIntPoint, const FCourtyardCell*> Floors;
     for (const auto& Cell : Plan.Cells)
     {
         Floors.Add(Cell.Position, &Cell);
+    }
+
+    // 1セルの小部屋は、隣の細道と同じ空間に統合しない。壁・出入口で独立した輪郭を作る。
+    TSet<FIntPoint> SingleRoomCells;
+    TSet<int32> SingleRoomIds;
+    for (const auto& Node : Plan.Nodes)
+    {
+        if (Node.Size == FIntPoint(1, 1) && Node.FloorCells.Num() == 1)
+        {
+            SingleRoomCells.Add(Node.FloorCells[0]);
+            SingleRoomIds.Add(Node.Id);
+        }
+    }
+
+    TSet<FIntPoint> RequiredTunnels;
+    for (const FIntPoint Small : SingleRoomCells)
+    {
+        for (int32 Direction=0; Direction<4; ++Direction)
+        {
+            const FIntPoint Step=WallRegionSteps[Direction];
+            const FIntPoint P=Small+Step;
+            const auto Neighbor=Floors.Find(P);
+            if(!Neighbor)continue;
+            const FIntPoint Side(-Step.Y,Step.X);
+            if((*Neighbor)->NodeId != INDEX_NONE || !Floors.Contains(P+Step) ||
+                Floors.Contains(P+Side) || Floors.Contains(P-Side) || ProtectedCells.Contains(P))
+            {
+                Result.Error=FString::Printf(TEXT("Small room requires a straight tunnel at %s"),*P.ToString());
+                return Result;
+            }
+            RequiredTunnels.Add(P);
+            if((*Neighbor)->Kind==ECourtyardCellKind::Tunnel)continue;
+            FCourtyardLink Tunnel;
+            Tunnel.From=Floors.FindChecked(Small)->NodeId;
+            Tunnel.To=Floors.FindChecked(P+Step)->NodeId;
+            Tunnel.Cells.Add(P);Tunnel.bAlley=false;Tunnel.Direction=Direction;Tunnel.Axis=Direction%2;
+            Result.AddedTunnels.Add(P,MoveTemp(Tunnel));
+        }
     }
 
     // 既存の経路1本につき、中央に近い安全な直線部分を最大1か所選ぶ。
@@ -22,6 +61,15 @@ FCourtyardWallRegions CourtyardWallRegions::Build(const FCourtyardPlan& Plan, co
         {
             continue;
         }
+        // 小部屋の接続用トンネルだけで、この経路の空間はすでに分かれている。
+        // さらに中央へ追加すると、2本の間に1セルだけの高い壁の区画が残るため省く。
+        const bool bHasRequiredTunnel = Route.Cells.ContainsByPredicate(
+            [&RequiredTunnels](const FIntPoint P) { return RequiredTunnels.Contains(P); });
+        if (bHasRequiredTunnel)
+        {
+            continue;
+        }
+
         int32 BestIndex = INDEX_NONE;
         int32 BestDirection = 0;
         int32 BestDistance = MAX_int32;
@@ -79,6 +127,45 @@ FCourtyardWallRegions CourtyardWallRegions::Build(const FCourtyardPlan& Plan, co
         }
     }
 
+    // 追加済みの1本を隣接セルへ延長する。離れた2本にはしないため、小さな区画を挟まない。
+    // 必須トンネルを先に処理し、候補順も固定して同じSeedの結果を再現する。
+    TArray<FIntPoint> TunnelStarts;
+    Result.AddedTunnels.GetKeys(TunnelStarts);
+    TunnelStarts.Sort([&](FIntPoint A, FIntPoint B)
+    {
+        if (RequiredTunnels.Contains(A) != RequiredTunnels.Contains(B)) return RequiredTunnels.Contains(A);
+        return A.X == B.X ? A.Y < B.Y : A.X < B.X;
+    });
+    for (const FIntPoint P : TunnelStarts)
+    {
+        if (!UseDoubleTunnel || !Result.AddedTunnels.Contains(P)) continue;
+        const FCourtyardLink Original = Result.AddedTunnels.FindChecked(P);
+        if (Original.Cells.Num() != 1 || !UseDoubleTunnel(Original)) continue;
+        const FIntPoint Step = WallRegionSteps[Original.Direction];
+        const FIntPoint Side(-Step.Y, Step.X);
+        for (const int32 Sign : {1, -1})
+        {
+            const FIntPoint Q = P + Step * Sign;
+            const auto Next = Floors.Find(Q);
+            if (!Next || (*Next)->Kind != ECourtyardCellKind::Street || (*Next)->NodeId != INDEX_NONE ||
+                Result.AddedTunnels.Contains(Q) || ProtectedCells.Contains(Q) ||
+                Floors.Contains(Q + Side) || Floors.Contains(Q - Side)) continue;
+            const FIntPoint Exit = Q + Step * Sign;
+            const auto ExitFloor = Floors.Find(Exit);
+            if (!ExitFloor || (*ExitFloor)->Kind == ECourtyardCellKind::Tunnel || Result.AddedTunnels.Contains(Exit)) continue;
+            // 延長先の向こうに別トンネルが近い場合、1セルの小区画を新しく残さない。
+            const FIntPoint Beyond = Exit + Step * Sign;
+            const auto BeyondFloor = Floors.Find(Beyond);
+            if ((*ExitFloor)->NodeId == INDEX_NONE &&
+                (Result.AddedTunnels.Contains(Beyond) || (BeyondFloor && (*BeyondFloor)->Kind == ECourtyardCellKind::Tunnel))) continue;
+            FCourtyardLink Extended = Original;
+            Extended.Cells = Sign > 0 ? TArray<FIntPoint>{P, Q} : TArray<FIntPoint>{Q, P};
+            Result.AddedTunnels.Add(P, Extended);
+            Result.AddedTunnels.Add(Q, Extended);
+            break;
+        }
+    }
+
     // 「部屋IDが違う」ではなく「トンネルなしで歩いてつながる」を同じ空間の基準にする。
     // 部屋から細道へ進んでも、開けた空間の途中で壁の高さが切り替わらない。
     TMap<FIntPoint, int32> RegionByCell;
@@ -108,7 +195,8 @@ FCourtyardWallRegions CourtyardWallRegions::Build(const FCourtyardPlan& Plan, co
                 const FIntPoint Next = P + Step;
                 const auto Neighbor = Floors.Find(Next);
                 if (Neighbor && (*Neighbor)->Kind != ECourtyardCellKind::Tunnel &&
-                    !Result.AddedTunnels.Contains(Next) && !RegionByCell.Contains(Next))
+                    !Result.AddedTunnels.Contains(Next) && !RegionByCell.Contains(Next) &&
+                    !SingleRoomCells.Contains(P) && !SingleRoomCells.Contains(Next))
                 {
                     RegionByCell.Add(Next, RegionId);
                     Queue.Add(Next);
@@ -126,7 +214,7 @@ FCourtyardWallRegions CourtyardWallRegions::Build(const FCourtyardPlan& Plan, co
     for (const auto& Cell : Plan.Cells)
     {
         const auto Region = RegionByCell.Find(Cell.Position);
-        if (Region && Owners[*Region] != INDEX_NONE)
+        if (Region && Owners[*Region] != INDEX_NONE && !SingleRoomIds.Contains(Owners[*Region]))
         {
             NearestOwner.Add(Cell.Position, Owners[*Region]);
             Queue.Add(Cell.Position);
@@ -160,17 +248,26 @@ FCourtyardWallRegions CourtyardWallRegions::Build(const FCourtyardPlan& Plan, co
     Result.RegionCount = Regions.Num();
 
     // 別ルートで同じ空間につながるだけの仕切りは不要なので、屋外の道へ戻す。
-    for (auto It = Result.AddedTunnels.CreateIterator(); It; ++It)
+    TArray<FIntPoint> RedundantCells;
+    for (const auto& Pair : Result.AddedTunnels)
     {
-        const FIntPoint P = It.Key();
-        const FIntPoint Step = WallRegionSteps[It.Value().Direction];
-        const int32 A = RegionByCell.FindChecked(P - Step);
-        const int32 B = RegionByCell.FindChecked(P + Step);
-        if (A == B)
+        const auto& Tunnel = Pair.Value;
+        if (Pair.Key != Tunnel.Cells[0]) continue;
+        const FIntPoint Step = WallRegionSteps[Tunnel.Direction];
+        const int32 A = RegionByCell.FindChecked(Tunnel.Cells[0] - Step);
+        const int32 B = RegionByCell.FindChecked(Tunnel.Cells.Last() + Step);
+        const bool bRequired = Tunnel.Cells.ContainsByPredicate(
+            [&RequiredTunnels](FIntPoint Cell) { return RequiredTunnels.Contains(Cell); });
+        if (A == B && !bRequired)
         {
-            Result.StyleOwnerByCell.Add(P, Result.StyleOwnerByCell.FindChecked(P - Step));
-            It.RemoveCurrent();
+            const int32 Owner = Result.StyleOwnerByCell.FindChecked(Tunnel.Cells[0] - Step);
+            for (const FIntPoint Cell : Tunnel.Cells)
+            {
+                Result.StyleOwnerByCell.Add(Cell, Owner);
+                RedundantCells.Add(Cell);
+            }
         }
     }
+    for (const FIntPoint Cell : RedundantCells) Result.AddedTunnels.Remove(Cell);
     return Result;
 }

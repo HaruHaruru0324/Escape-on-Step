@@ -1,4 +1,4 @@
-﻿/**
+/**
  * BP生成版の編集用ノードを作成する補助。製品の実行時には使わない。
  * edit.txt は関数・ノード・ピン接続・既定値・座標の明示的な一覧。
  * Apply は複製した専用BPだけを編集し、コンパイルエラーがあれば保存しない。
@@ -144,7 +144,7 @@ namespace CourtyardOrganicBPEditor
         }
         else
         {
-            FBlueprintEditorUtils::AddFunctionGraph<UClass>(BP, G, false, nullptr);
+            FBlueprintEditorUtils::AddFunctionGraph<UClass>(BP, G, true, nullptr);
         }
         return G;
     }
@@ -927,4 +927,48 @@ namespace CourtyardOrganicBPEditor
 static FAutoConsoleCommand ApplyCourtyardBP(TEXT("CourtyardOrganicBP.Apply"),
     TEXT("Create the Courtyard Blueprint algorithm graphs."),
     FConsoleCommandDelegate::CreateStatic(&CourtyardOrganicBPEditor::Apply));
+
+namespace CourtyardOrganicBPCalls
+{
+    void Enable()
+    {
+        FString Report;
+        const TCHAR* Paths[] = {
+            TEXT("/Game/AutoCreateMap/Courtyard/ISMPrototype/Blueprints/BP_Courtyard_Generator_ISM"),
+            TEXT("/Game/AutoCreateMap/Courtyard/ISMPrototype/Blueprints/BP_Courtyard_Generator_OrganicBP")};
+        for (const TCHAR* Path : Paths)
+        {
+            auto* BP = LoadObject<UBlueprint>(nullptr, Path);
+            if (!BP) continue;
+            int32 Count = 0;
+            for (UEdGraph* Graph : BP->FunctionGraphs)
+            {
+                for (UEdGraphNode* Node : Graph->Nodes)
+                {
+                    if (auto* Entry = Cast<UK2Node_FunctionEntry>(Node))
+                    {
+                        Entry->ClearExtraFlags(FUNC_Private | FUNC_Protected);
+                        Entry->AddExtraFlags(FUNC_BlueprintCallable | FUNC_Public);
+                        ++Count;
+                    }
+                }
+            }
+            FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
+            FCompilerResultsLog Log;
+            FKismetEditorUtilities::CompileBlueprint(BP, EBlueprintCompileOptions::SkipSave, &Log);
+            Report += FString::Printf(TEXT("%s functions=%d errors=%d warnings=%d\n"), Path, Count, Log.NumErrors, Log.NumWarnings);
+            if (!Log.NumErrors)
+            {
+                FSavePackageArgs Args; Args.TopLevelFlags = RF_Public | RF_Standalone;
+                UPackage::SavePackage(BP->GetOutermost(), BP,
+                    *FPackageName::LongPackageNameToFilename(BP->GetOutermost()->GetName(), FPackageName::GetAssetPackageExtension()), Args);
+            }
+        }
+        FFileHelper::SaveStringToFile(Report, *(FPaths::ProjectSavedDir() / TEXT("CourtyardOrganicBP/callable-result.txt")));
+    }
+}
+static FAutoConsoleCommand EnableCourtyardBPCalls(TEXT("CourtyardOrganicBP.EnableCalls"),
+    TEXT("Enable Blueprint calls for existing custom Courtyard helper graphs without rewiring."),
+    FConsoleCommandDelegate::CreateStatic(&CourtyardOrganicBPCalls::Enable));
 #endif
+
