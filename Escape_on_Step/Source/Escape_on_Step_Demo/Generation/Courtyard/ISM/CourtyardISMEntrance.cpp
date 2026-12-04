@@ -1,4 +1,4 @@
-#include "Generation/Courtyard/ISM/CourtyardISMGenerator.h"
+﻿#include "Generation/Courtyard/ISM/CourtyardISMGenerator.h"
 #include "Generation/Courtyard/Layout/CourtyardEntranceLayout.h"
 #include "Components/SceneComponent.h"
 #include "Engine/StaticMesh.h"
@@ -124,9 +124,10 @@ bool ACourtyardISMGenerator::PrepareCustomEntrance()
             // 導入エリアのRollを0にする。水平回転だけを変更し、通路全体を横倒しにしない。
             0);
 
-        // 通路内にある既存PlayerStartを優先し、通路に対する開始位置の関係を維持する。
+        // 自作IntroのPlayerSpawnPointを優先する。従来のPlayerStartはマーカーがない場合だけ使う。
         // SpawnTransform（SpawnTransform）を位置・回転・拡大率として用意し、OldAreaTransformで初期化する。
         FTransform SpawnTransform = OldAreaTransform;
+        bool bHasExplicitSpawnPoint = false;
         for (USceneComponent* Component : Components)
         {
             // 「対象のコンポーネント（Component）で、比較用の名前を取得するがFName(TEXT("PlayerSpawnPoint"))と等しい」に当てはまる場合だけ、続く文を実行する。
@@ -134,6 +135,7 @@ bool ACourtyardISMGenerator::PrepareCustomEntrance()
             {
                 // SpawnTransformを、対象のコンポーネント（Component）で、部品のワールド姿勢を取得するに設定する。
                 SpawnTransform = Component->GetComponentTransform();
+                bHasExplicitSpawnPoint = true;
                 break;
             }
         }
@@ -142,7 +144,7 @@ bool ACourtyardISMGenerator::PrepareCustomEntrance()
         // UseStart（UseStart）を真偽値として用意し、で初期化する。
         const bool UseStart =
             // 既設PlayerStartが有効で、導入エリアの外接範囲を150cm広げた内側にある場合だけ、その相対開始位置を優先する。
-            IsValid(Start) && EntranceArea->GetComponentsBoundingBox().ExpandBy(150).IsInsideOrOn(
+            !bHasExplicitSpawnPoint && IsValid(Start) && EntranceArea->GetComponentsBoundingBox().ExpandBy(150).IsInsideOrOn(
                                   // 配置済みのPlayerStart Actor（Start）で、Actorの位置を取得する。
                                   Start->GetActorLocation());
         if (UseStart)

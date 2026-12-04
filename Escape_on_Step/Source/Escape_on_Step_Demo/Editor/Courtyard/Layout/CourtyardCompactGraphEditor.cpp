@@ -1,3 +1,4 @@
+#include "Editor/Courtyard/Layout/CourtyardCompactGraphEditor.h"
 #if WITH_EDITOR
 #include "CoreMinimal.h"
 #include "HAL/IConsoleManager.h"
@@ -231,10 +232,108 @@ void BringRowsCloser(TArray<FRect>& Rects)
   }
  }
 }
-void Apply()
+// Trueを横、FalseやLoop Completedを下の行へ置き、独立イベントは別のまとまりにする。
+void ArrangeExecutionRows(TArray<FRect>& Rects)
 {
- auto* BP=LoadObject<UBlueprint>(nullptr,TEXT("/Game/AutoCreateMap/Courtyard/ISMPrototype/Blueprints/BP_Courtyard_Generator_ISM.BP_Courtyard_Generator_ISM"));check(BP);
- TArray<UEdGraph*> Graphs;for(UEdGraph* G:BP->UbergraphPages)Graphs.Add(G);for(UEdGraph* G:BP->FunctionGraphs)Graphs.Add(G);
+ TMap<UEdGraphNode*,int32> Index;
+ for(int32 I=0;I<Rects.Num();++I)Index.Add(Rects[I].Node,I);
+ TSet<int32> Placed;
+ TFunction<double(int32,double,double)> Flow;
+ Flow=[&](int32 Id,double X,double Y)
+ {
+  if(Placed.Contains(Id))return Y;
+  Placed.Add(Id);auto& R=Rects[Id];
+  R.Position=FVector2D(FMath::CeilToDouble(X/16)*16,FMath::CeilToDouble(Y/16)*16);
+  double Bottom=R.Position.Y+R.Size.Y;
+  TArray<UEdGraphPin*> Outputs;
+  for(auto* P:R.Node->Pins)if(P->Direction==EGPD_Output&&P->PinType.PinCategory==UEdGraphSchema_K2::PC_Exec)Outputs.Add(P);
+  const auto Priority=[](const UEdGraphPin* P)
+  {
+   const FString Name=P->PinName.ToString();
+   return (Name==TEXT("then")||Name==TEXT("LoopBody")||Name==TEXT("then_0"))?0:(Name==TEXT("else")?2:1);
+  };
+  Outputs.StableSort([&](const UEdGraphPin& A,const UEdGraphPin& B){return Priority(&A)<Priority(&B);});
+  bool Primary=true;
+  for(auto* P:Outputs)for(auto* To:P->LinkedTo)
+  {
+   const int32* Child=Index.Find(To->GetOwningNode());
+   if(!Child||Placed.Contains(*Child)||!HasExecution(Rects[*Child].Node))continue;
+   const double ChildY=Primary?R.Position.Y:Bottom+112;
+   Bottom=FMath::Max(Bottom,Flow(*Child,R.Position.X+R.Size.X+104,ChildY));
+   Primary=false;
+  }
+  return Bottom;
+ };
+
+ TArray<int32> Order;
+ for(int32 I=0;I<Rects.Num();++I)if(HasExecution(Rects[I].Node))Order.Add(I);
+ Order.StableSort([&](int32 A,int32 B){return Rects[A].Position.Y==Rects[B].Position.Y?Rects[A].Position.X<Rects[B].Position.X:Rects[A].Position.Y<Rects[B].Position.Y;});
+ double Bottom=-160;
+ for(int32 Id:Order)
+ {
+  bool HasParent=false;
+  for(auto* P:Rects[Id].Node->Pins)if(P->Direction==EGPD_Input&&P->PinType.PinCategory==UEdGraphSchema_K2::PC_Exec&&!P->LinkedTo.IsEmpty())HasParent=true;
+  if(!HasParent&&!Placed.Contains(Id))Bottom=FMath::Max(Bottom,Flow(Id,0,Bottom+160));
+ }
+ for(int32 Id:Order)if(!Placed.Contains(Id))Bottom=FMath::Max(Bottom,Flow(Id,0,Bottom+160));
+
+ // 入力値は使う処理の左下へ寄せる。共有入力や配線そのものは複製・変更しない。
+ const auto FreeY=[&](int32 Id,double X,double Desired)
+ {
+  double Y=FMath::CeilToDouble(Desired/16)*16;
+  for(int32 Pass=0;Pass<=Rects.Num();++Pass)
+  {
+   double Next=Y;
+   for(int32 Other:Placed)if(Other!=Id)
+   {
+    const auto& R=Rects[Other];
+    if(X<R.Position.X+R.Size.X+48&&X+Rects[Id].Size.X+48>R.Position.X&&
+       Y<R.Position.Y+R.Size.Y+64&&Y+Rects[Id].Size.Y+64>R.Position.Y)
+     Next=FMath::Max(Next,FMath::CeilToDouble((R.Position.Y+R.Size.Y+80)/16)*16);
+   }
+   if(Next==Y)break;Y=Next;
+  }
+  return Y;
+ };
+ TFunction<void(int32)> Inputs;
+ Inputs=[&](int32 Consumer)
+ {
+  for(auto* P:Rects[Consumer].Node->Pins)if(P->Direction==EGPD_Input&&P->PinType.PinCategory!=UEdGraphSchema_K2::PC_Exec)
+   for(auto* Source:P->LinkedTo)
+   {
+    const int32* Id=Index.Find(Source->GetOwningNode());
+    if(!Id||Placed.Contains(*Id)||HasExecution(Rects[*Id].Node))continue;
+    auto& R=Rects[*Id];const auto& Target=Rects[Consumer];
+    const double X=FMath::FloorToDouble((Target.Position.X-R.Size.X-72)/16)*16;
+    const double Y=HasExecution(Target.Node)?Target.Position.Y+Target.Size.Y+80:Target.Position.Y;
+    R.Position=FVector2D(X,FreeY(*Id,X,Y));
+    Placed.Add(*Id);Inputs(*Id);
+   }
+ };
+ Order.StableSort([&](int32 A,int32 B){return Rects[A].Position.Y==Rects[B].Position.Y?Rects[A].Position.X<Rects[B].Position.X:Rects[A].Position.Y<Rects[B].Position.Y;});
+ for(int32 Id:Order)Inputs(Id);
+ if(Order.IsEmpty())
+ {
+  double Row=0;
+  for(int32 I=0;I<Rects.Num();++I)if(!Placed.Contains(I))
+  {
+   bool HasConsumer=false;
+   for(auto* P:Rects[I].Node->Pins)if(P->Direction==EGPD_Output&&!P->LinkedTo.IsEmpty())HasConsumer=true;
+   if(!HasConsumer){Rects[I].Position=FVector2D(1200,Row);Placed.Add(I);Inputs(I);Row+=Rects[I].Size.Y+160;}
+  }
+ }
+ Bottom=Placed.IsEmpty()?0:Bounds(Rects.FilterByPredicate([&](const FRect& R){return Placed.Contains(Index.FindChecked(R.Node));})).Max.Y;
+ double X=0;
+ for(int32 I=0;I<Rects.Num();++I)if(!Placed.Contains(I))
+ {
+  Rects[I].Position=FVector2D(X,FreeY(I,X,Bottom+144));Placed.Add(I);Inputs(I);X+=Rects[I].Size.X+104;
+ }
+}
+
+bool CompactBlueprint(UBlueprint* BP,const FString& ReportPath,bool ArrangeExecutionFlow)
+{
+ if(!BP)return false;
+ TArray<UEdGraph*> Graphs;BP->GetAllGraphs(Graphs);
  TArray<TSharedPtr<FJsonValue>> Reports;
  for(UEdGraph* Graph:Graphs)
  {
@@ -253,7 +352,9 @@ void Apply()
    for(const auto& R:Original)
     if(FBox2D(FVector2D(Comment.Node->NodePosX,Comment.Node->NodePosY),FVector2D(Comment.Node->NodePosX+Comment.Node->NodeWidth,Comment.Node->NodePosY+Comment.Node->NodeHeight)).IsInside(R.Position))Comment.Members.Add(R.Node);
   const FString Before=Wiring(Original);
-  auto A=Original,B=Original;
+  auto Initial=Original;
+  if(ArrangeExecutionFlow)ArrangeExecutionRows(Initial);
+  auto A=Initial,B=Initial;
   CompactAxis(A,true);CompactAxis(A,false);
   CompactAxis(B,false);CompactAxis(B,true);
   const auto Area=[](const TArray<FRect>& R){const auto S=Bounds(R).GetSize();return S.X*S.Y;};
@@ -281,13 +382,20 @@ void Apply()
   }
   Report->SetArrayField(TEXT("rects"),Nodes);Reports.Add(MakeShared<FJsonValueObject>(Report));
  }
- FBlueprintEditorUtils::MarkBlueprintAsModified(BP);FCompilerResultsLog Results;FKismetEditorUtilities::CompileBlueprint(BP,EBlueprintCompileOptions::None,&Results);check(Results.NumErrors==0);
+ FBlueprintEditorUtils::MarkBlueprintAsModified(BP);FCompilerResultsLog Results;FKismetEditorUtilities::CompileBlueprint(BP,EBlueprintCompileOptions::SkipSave,&Results);
+ if(Results.NumErrors)return false;
  FSavePackageArgs Args;Args.TopLevelFlags=RF_Public|RF_Standalone;Args.SaveFlags=SAVE_NoError;
  check(UPackage::SavePackage(BP->GetOutermost(),BP,*FPackageName::LongPackageNameToFilename(BP->GetOutermost()->GetName(),FPackageName::GetAssetPackageExtension()),Args));
  auto Root=MakeShared<FJsonObject>();Root->SetArrayField(TEXT("graphs"),Reports);Root->SetNumberField(TEXT("compile_errors"),Results.NumErrors);
  FString Json;auto Writer=TJsonWriterFactory<>::Create(&Json);FJsonSerializer::Serialize(Root,Writer);
- FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/TEXT("CourtyardCompactGraphReport.json")));
+ FFileHelper::SaveStringToFile(Json,*ReportPath);
  UE_LOG(LogTemp,Display,TEXT("COURTYARD_COMPACT_GRAPHS_SAVED graphs=%d"),Reports.Num());
+ return true;
+}
+void Apply()
+{
+ auto* BP=LoadObject<UBlueprint>(nullptr,TEXT("/Game/AutoCreateMap/Courtyard/ISMPrototype/Blueprints/BP_Courtyard_Generator_ISM.BP_Courtyard_Generator_ISM"));
+ CompactBlueprint(BP,FPaths::ProjectSavedDir()/TEXT("CourtyardCompactGraphReport.json"));
 }
 static FAutoConsoleCommand Command(TEXT("CourtyardGraph.Compact"),TEXT("Compact only the positions of nodes in the owned ISM Blueprint."),FConsoleCommandDelegate::CreateStatic(&Apply));
 }
