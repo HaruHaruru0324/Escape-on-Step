@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include "CoreMinimal.h"
 #include "Generation/Courtyard/Rendering/CourtyardGenerator.h"
 #include "Generation/Courtyard/ISM/CourtyardISMModuleCatalog.h"
@@ -224,6 +224,48 @@ public:
 		int32							NodeId,
 		const TSoftObjectPtr<UWorld>&	DefaultFacade);
 
+	// Introの移動後、メッシュ配置と通行検査の前に共通床を用意する
+	UFUNCTION(BlueprintImplementableEvent, Category = "Courtyard ISM|Ground")
+	void BuildLargeGround();
+
+    /** 細道で基本にする壁。未指定ならTheme.Facadesの先頭を使う。 */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Courtyard ISM|Alleys")
+    TSoftObjectPtr<UWorld> NarrowAlleyBaseFacade;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Courtyard ISM|Alleys", meta = (ClampMin = "0", ClampMax = "1"))
+    float NarrowAlleyAlternateChance = 0.10f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Courtyard ISM|Tunnels", meta = (ClampMin = "0", ClampMax = "1"))
+    float DoubleTunnelChance = 0.50f;
+
+    /** 小部屋の中心同士を離す目標距離。配置範囲内で可能な限り確保する。 */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Courtyard ISM|Small Rooms", meta = (ClampMin = "0", ClampMax = "20"))
+    int32 SmallRoomMinimumSpacing = 6;
+
+    /** 細道の壁候補を決定する。BPで上書き可能。部屋の高さの選択はこの後に適用される。 */
+    UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category = "Courtyard ISM|Alleys")
+    TSoftObjectPtr<UWorld> SelectNarrowAlleyFacade(FIntPoint Cell, int32 Direction, const TSoftObjectPtr<UWorld>& DefaultFacade);
+
+    UFUNCTION(BlueprintPure, Category = "Courtyard ISM|Alleys")
+    TSoftObjectPtr<UWorld> GetNarrowAlleyBaseFacade(const TSoftObjectPtr<UWorld>& DefaultFacade) const;
+
+    UFUNCTION(BlueprintPure, Category = "Courtyard ISM|Alleys")
+    TSoftObjectPtr<UWorld> GetNarrowAlleyAlternateFacade(FIntPoint Cell, int32 Direction, const TSoftObjectPtr<UWorld>& BaseFacade) const;
+
+    /** 分岐や出口が安全な直線に限り、このBP判断を使って2連にする。 */
+    UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category = "Courtyard ISM|Tunnels")
+    bool ShouldUseDoubleTunnel(FIntPoint StartCell, int32 FromNode, int32 ToNode);
+
+    /** 同じSeed・座標・Saltなら同じ0以上1未満の値を返し、ほかの抽選順を変えない。 */
+    UFUNCTION(BlueprintPure, Category = "Courtyard ISM|Random")
+    float CourtyardCellRandom(FIntPoint Cell, int32 Salt) const;
+
+    /** 経路を作る前に呼ぶ。部屋の形・個数を変えず、小部屋の位置だけを分散させる。 */
+    UFUNCTION(BlueprintCallable, Category = "Courtyard ISM|Blueprint Search")
+    static void SpreadSmallBlueprintRooms(UPARAM(ref) TArray<FCourtyardNode>& Rooms, int32 Limit, int32 MinimumSpacing);
+
+    UPROPERTY(BlueprintReadOnly, Category = "Courtyard ISM|Walls|Result")
+    int32 WallStyleDoubleTunnelCount = 0;
 
     /** ONなら直接つながる部屋・細道の高さを揃え、切り替えを短いトンネル内に限定する。 */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Courtyard ISM|Walls")
@@ -238,6 +280,10 @@ public:
 
     UPROPERTY(BlueprintReadOnly, Category = "Courtyard ISM|Walls|Result")
     int32 WallStyleAddedTunnelCount = 0;
+
+	// ONの場合、セルごとの床を配置せず、BPで共通床を用意する
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Courtyard ISM|Ground");
+	bool bUseLargeGround = false;
 
 private:
     // この後の値をUEのプロパティとして登録する（実行時専用でアセットへ保存しない）。
