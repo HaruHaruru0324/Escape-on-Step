@@ -89,7 +89,7 @@ TArray<FVector> UDungeonLightPlacementLibrary::PlanRegionLightPositions(
 	const UObject* WorldContextObject, const TArray<FVector>& CandidateWorldPositions,
 	const TArray<FVector>& ExistingLightWorldPositions, double GridSize,
 	TArray<int32>& CandidateRegionIds, TArray<double>& AttenuationRadii,
-	bool& bLimitReached, int32 MaxNewLights)
+	bool& bLimitReached, int32 MaxNewLights, bool bCheckPlacementCollision)
 {
 	using namespace DungeonLightRegions;
 	TArray<FVector> Result;
@@ -123,10 +123,10 @@ TArray<FVector> UDungeonLightPlacementLibrary::PlanRegionLightPositions(
 		FIntPoint Key;
 		if (!KeyFor(P,Key) || Lookup.Contains(Key)) continue;
 		// Reject walls/pillars at body height and clearance around the ceiling fixture.
-		if (World->OverlapAnyTestByObjectType(P-FVector(0,0,120),FQuat::Identity,Objects,
+		if (bCheckPlacementCollision && (World->OverlapAnyTestByObjectType(P-FVector(0,0,120),FQuat::Identity,Objects,
 			FCollisionShape::MakeBox(FVector(Clearance,Clearance,10)),Params) ||
 			World->OverlapAnyTestByObjectType(P,FQuat::Identity,Objects,
-			FCollisionShape::MakeBox(FVector(Clearance,Clearance,5)),Params)) continue;
+			FCollisionShape::MakeBox(FVector(Clearance,Clearance,5)),Params))) continue;
 		FCell Cell; Cell.Key=Key; Cell.Position=P;
 		Lookup.Add(Key,Cells.Add(Cell));
 	}

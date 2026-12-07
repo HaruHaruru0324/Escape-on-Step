@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "CoreMinimal.h"
 #include "Kismet/BlueprintFunctionLibrary.h"
@@ -14,6 +14,7 @@ public:
 	/** One light per open floor region. Run after ALL wall/route changes, before spawning lights.
 	 * Uses WorldStatic/WorldDynamic collision at wall height; excludes pawns.
 	 * A 3x3 open core joins broad openings; 1-2 cell necks separate cores.
+	 * bCheckPlacementCollision=false skips candidate clearance overlaps; wall-region traces remain.
 	 * CandidateRegionIds aligns with input (-1 for obstructed/invalid cells).
 	 * Radii aligns with returned positions. Existing lights suppress their own region only.
 	 * Single, axis-aligned floor lattice; max 16384 candidates and 256 new lights.
@@ -27,7 +28,8 @@ public:
 		TArray<int32>& CandidateRegionIds,
 		TArray<double>& AttenuationRadii,
 		bool& bLimitReached,
-		int32 MaxNewLights = 256);
+		int32 MaxNewLights = 256,
+		bool bCheckPlacementCollision = true);
 
 	/**
 	 * Greedy farthest-point sampling in world XY. Returned Z values are preserved.

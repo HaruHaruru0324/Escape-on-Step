@@ -2,6 +2,7 @@
 #include "CoreMinimal.h"
 #include "Generation/Courtyard/Rendering/CourtyardGenerator.h"
 #include "Generation/Courtyard/ISM/CourtyardISMModuleCatalog.h"
+#include "Generation/Courtyard/Layout/CourtyardGoalPortals.h"
 #include "CourtyardISMGenerator.generated.h"
 class UInstancedStaticMeshComponent;
 class UDecalComponent;
@@ -285,6 +286,40 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Courtyard ISM|Ground");
 	bool bUseLargeGround = false;
 
+    /** 失敗時は別Seedで再試行し、尽きたら安全な代替マップを作る。 */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Courtyard ISM|Recovery")
+    bool bRecoverGenerationFailures = true;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Courtyard ISM|Recovery", meta=(ClampMin="0", ClampMax="5"))
+    int32 MaxGenerationRetries = 2;
+
+    UPROPERTY(BlueprintReadOnly, Category="Courtyard ISM|Recovery|Result")
+    int32 GenerationRetriesUsed = 0;
+
+    UPROPERTY(BlueprintReadOnly, Category="Courtyard ISM|Recovery|Result")
+    bool bRecoveryPending = false;
+
+    UPROPERTY(BlueprintReadOnly, Category="Courtyard ISM|Recovery|Result")
+    bool bUsingFallbackLayout = false;
+
+    UPROPERTY(BlueprintReadOnly, Category="Courtyard ISM|Recovery|Result")
+    FString LastRecoveryReason;
+
+    /** 通常は元のBP生成関数を呼ぶ。復旧時の生成方法をBPからも差し替えられる。 */
+    UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category="Courtyard ISM|Recovery")
+    bool RegenerateCourtyardForRecovery();
+
+    UFUNCTION(BlueprintPure, Category="Courtyard ISM|Recovery")
+    bool ShouldUseCourtyardIntroduction() const { return !bUsingFallbackLayout && (EntranceArea != nullptr || IntroCorridor != nullptr); }
+
+    /** U字の両脚を、既存の照明付きトンネルと同じ描画経路で作る。 */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Courtyard ISM|Goal")
+    bool bGoalUTunnels = true;
+    UPROPERTY(BlueprintReadOnly, Category="Courtyard ISM|Goal|Result")
+    int32 GoalUTunnelCount = 0;
+    UFUNCTION(BlueprintPure, Category="Courtyard ISM|Goal")
+    TArray<FCourtyardLink> GetGoalUTunnelRuns() const;
+
 private:
     // この後の値をUEのプロパティとして登録する（実行時専用でアセットへ保存しない）。
     UPROPERTY(Transient)
@@ -304,6 +339,19 @@ private:
     TArray<TObjectPtr<UDecalComponent>> PrototypeDecals;
     // ISM描画の継続予約（BuildTimer）をFTimerHandleとして宣言する。
     FTimerHandle BuildTimer;
+    FTimerHandle RecoveryTimer;
+    bool bRecoveryAttemptInProgress = false;
+    bool bSeedOverriddenForRecovery = false;
+    int32 ConfiguredSeedBeforeRecovery = -1;
+
+    // Engine標準のCubeを参照し、部品カタログの欠落時にも床・外周壁を描画できるようにする。
+    UPROPERTY()
+    TObjectPtr<UStaticMesh> RecoveryCubeMesh;
+
+    bool ScheduleGenerationRecovery(const FString& Reason);
+    void RecoverCourtyardGeneration();
+    bool BuildRecoveryFallback();
+    void RestoreRecoverySeed();
     // 次に描画するグループの添字（GroupIndex）に0を格納する。次に生成するActorの添字（ActorIndex）に0を格納する。次に生成するデカールの添字（DecalIndex）に0を格納する。
     int32 GroupIndex = 0, ActorIndex = 0, DecalIndex = 0;
     // ISM描画を開始した実時間（秒）（BuildStarted）を倍精度の実数として用意し、0で初期化する。

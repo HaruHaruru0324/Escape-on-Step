@@ -11,6 +11,7 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Kismet/GameplayStatics.h"
 #include "TimerManager.h"
+#include "UObject/ConstructorHelpers.h"
 #include "Camera/PlayerCameraManager.h"
 #include "Generation/Courtyard/Intro/CourtyardIntroCorridor.h"
 #include "Generation/Courtyard/Layout/CourtyardEntranceLayout.h"
@@ -41,12 +42,16 @@ namespace
 ACourtyardISMGenerator::ACourtyardISMGenerator()
 {
     bGenerateOnBeginPlay = false;
+    static ConstructorHelpers::FObjectFinder<UStaticMesh> Cube(TEXT("/Engine/BasicShapes/Cube.Cube"));
+    RecoveryCubeMesh = Cube.Object;
 }
 
 // この関数の役割：終了時のタイマー解除や移動制限解除。ここから本体を定義する。
 void ACourtyardISMGenerator::EndPlay(const EEndPlayReason::Type Reason)
 {
     // ワールドのタイマー管理機能を取得するで、指定した処理の継続予約を解除する
+    GetWorldTimerManager().ClearTimer(RecoveryTimer);
+    bRecoveryPending = false;
     GetWorldTimerManager().ClearTimer(BuildTimer);
     // ISM生成中のプレイヤー移動を停止または復帰する
     FreezePrototypePlayer(false);
@@ -57,7 +62,10 @@ void ACourtyardISMGenerator::EndPlay(const EEndPlayReason::Type Reason)
 /** 再生成・終了時に、生成したISM・Actor・デカールと処理待ちのキューを片付ける。 */
 void ACourtyardISMGenerator::ClearCourtyardISM()
 {
+    if (!bRecoveryAttemptInProgress) RestoreRecoverySeed();
     // ワールドのタイマー管理機能を取得するで、指定した処理の継続予約を解除する
+    GetWorldTimerManager().ClearTimer(RecoveryTimer);
+    bRecoveryPending = false;
     GetWorldTimerManager().ClearTimer(BuildTimer);
     // ISM生成中のプレイヤー移動を停止または復帰する
     FreezePrototypePlayer(false);
@@ -91,6 +99,8 @@ void ACourtyardISMGenerator::ClearCourtyardISM()
     PrototypeActors.Reset();
     PrototypeDecals.Reset();
     ModulePlacements.Reset();
+    GoalUTunnelCount = 0;
+    bUsingFallbackLayout = false;
     EntranceCells.Reset();
     // 次に描画するグループの添字（GroupIndex）を、ActorIndex = DecalIndex = 0に設定する。
     GroupIndex = ActorIndex = DecalIndex = 0;
@@ -160,7 +170,7 @@ bool ACourtyardISMGenerator::ShouldUseDoubleTunnel_Implementation(FIntPoint Star
     return CourtyardCellRandom(StartCell, 19721) < DoubleTunnelChance;
 }
 
-/** 失敗状態と理由を記録し、プレイヤーの移動制限・暗転を解除する。 */
+/** 失敗を記録して復旧を予約する。復旧無効時だけ移動制限と暗転を解除する。 */
 bool ACourtyardISMGenerator::PrototypeFail(const FString& Reason)
 {
     // 生成失敗の理由（GenerationError）を、終了または失敗の理由（Reason）に設定する。
@@ -171,6 +181,8 @@ bool ACourtyardISMGenerator::PrototypeFail(const FString& Reason)
     // ワールドのタイマー管理機能を取得するで、指定した処理の継続予約を解除する
     GetWorldTimerManager().ClearTimer(BuildTimer);
     // ISM生成中のプレイヤー移動を停止または復帰する
+    if (ScheduleGenerationRecovery(Reason)) return false;
+
     FreezePrototypePlayer(false);
 
     // 「autoとCamera = UGameplayStatics::GetPlayerCameraManager(this, 0)の積」に当てはまる場合だけ実行
@@ -342,7 +354,7 @@ bool ACourtyardISMGenerator::RenderCourtyardISMPlan(const FCourtyardPlan& NewPla
         }
     }
     // 独立マップとして開始する場合も、左端固定にせず開始セルと遠いゴールを選ぶ。
-    if (!IsValid(EntranceArea) && !IsValid(IntroCorridor))
+    if (bUsingFallbackLayout || (!IsValid(EntranceArea) && !IsValid(IntroCorridor)))
     {
         // StartSelection（StartSelection）を入口候補の情報として宣言する。
         FCourtyardEntranceSelection StartSelection;
@@ -697,6 +709,10 @@ void ACourtyardISMGenerator::BuildNextBatch()
         }
         bPrototypeRendering = false;
         bGenerationComplete = true;
+        bGenerationFailed = false;
+        bRecoveryPending = false;
+        GenerationError.Reset();
+        RestoreRecoverySeed();
         // ISM生成中のプレイヤー移動を停止または復帰する
         FreezePrototypePlayer(false);
         // ISM描画にかかった秒数（PrototypeRenderSeconds）を、
@@ -750,6 +766,19 @@ void ACourtyardISMGenerator::BuildNextBatch()
 }
 
 /** 床セルの隣接関係から外壁・出入口・直線トンネル・屋内壁の配置を組み立てる。 */
+TArray<FCourtyardLink> ACourtyardISMGenerator::GetGoalUTunnelRuns() const
+{
+    if (!bGoalUTunnels) return {};
+    const auto* Property=FindFProperty<FArrayProperty>(GetClass(),TEXT("GoalCorridorCells"));
+    const auto* Inner=Property ? CastField<FStructProperty>(Property->Inner) : nullptr;
+    if (!Inner || Inner->Struct!=TBaseStructure<FIntPoint>::Get()) return {};
+    TArray<FIntPoint> Route;
+    FScriptArrayHelper Values(Property,Property->ContainerPtrToValuePtr<void>(this));
+    for (int32 Index=0; Index<Values.Num(); ++Index)
+        Route.Add(*reinterpret_cast<const FIntPoint*>(Values.GetRawPtr(Index)));
+    return UCourtyardGoalPortals::FindGoalUTunnelRuns(Route,Plan);
+}
+
 void ACourtyardISMGenerator::PlanModules()
 {
     // BPによる抽選は残し、壁・入口へ渡すIDだけを実際につながった空間単位へ統一する。
@@ -777,6 +806,11 @@ void ACourtyardISMGenerator::PlanModules()
     };
 
     ModulePlacements.Reset();
+    TMap<FIntPoint,FCourtyardLink> GoalTunnels;
+    const auto GoalRuns=GetGoalUTunnelRuns();
+    GoalUTunnelCount=GoalRuns.Num();
+    for (const auto& Run : GoalRuns)
+        for (const auto Cell : Run.Cells) GoalTunnels.Add(Cell,Run);
     // 床セルの一覧または索引（Cells）をキーで値を引く表として宣言する。
     TMap<FIntPoint, const FCourtyardCell*> Cells;
     for (const auto& C : Plan.Cells)
@@ -857,6 +891,8 @@ void ACourtyardISMGenerator::PlanModules()
         // 「Cの床の種別がECourtyardCellKind::Tunnelと等しい」に当てはまる場合だけ実行
         const FCourtyardLink* TunnelLink = C.Kind == ECourtyardCellKind::Tunnel
             ? &Plan.Links[C.LinkId] : Regions.AddedTunnels.Find(C.Position);
+        // ゴールの平行な両脚だけを既存トンネルとして描く。接近路・横通路・ゴール床は残す。
+        if (!TunnelLink) TunnelLink=GoalTunnels.Find(C.Position);
         if (TunnelLink)
         {
             // Link（Link）を右辺から自動判定した型として用意し、生成結果（Plan）のLinksの
@@ -1120,7 +1156,7 @@ bool ACourtyardISMGenerator::ValidatePhysicalLayout()
         Query.AddIgnoredActor(*It);
     }
     // 迷路側の床だけでなく、導入通路から中央・左右を通って入れることも確認する。
-    if (IsValid(EntranceArea))
+    if (!bUsingFallbackLayout && IsValid(EntranceArea))
     {
         const FVector Forward = EntranceTransform.GetUnitAxis(EAxis::X);
         const FVector Right = EntranceTransform.GetUnitAxis(EAxis::Y);
@@ -1163,7 +1199,7 @@ bool ACourtyardISMGenerator::ValidatePhysicalLayout()
         // ISM生成を失敗状態にして移動制限と暗転を解除する
         return PrototypeFail(TEXT("Player start is blocked"));
     }
-    if (!IsValid(EntranceArea) && !IsValid(IntroCorridor))
+    if (bUsingFallbackLayout || (!IsValid(EntranceArea) && !IsValid(IntroCorridor)))
     {
         // 導入通路を使わない開始では、プレイヤーを生成結果の開始セルへ移動する。
 		// 開始セルの判定中心へ、移動経路のSweepなし・TeleportPhysicsで瞬間移動する。
@@ -1290,7 +1326,7 @@ bool ACourtyardISMGenerator::ValidatePhysicalLayout()
             return PrototypeFail(TEXT("Floor support missing"));
         }
     }
-    if (IsValid(EntranceArea) && bMoveEntranceAreaToMaze)
+    if (!bUsingFallbackLayout && IsValid(EntranceArea) && bMoveEntranceAreaToMaze)
     {
         // 通路を移動した生成中は移動を停止し、検査後に通路内の開始位置へ配置する。
         // SpawnLocationを3次元ベクトルとして用意し、
@@ -1323,7 +1359,11 @@ bool ACourtyardISMGenerator::ValidatePhysicalLayout()
             Controller->SetControlRotation(EntranceSpawnTransform.Rotator());
         }
     }
-    if (GoalClass)
+    // BP側は完了通知のSpawnGoalBPで、椅子・向き・高さを含めて配置する。
+    // そのBPを使う場合は、ここからも生成してゴールを二重に置かない。
+    const UFunction* BlueprintGoalSpawner = FindFunction(TEXT("SpawnGoalBP"));
+    const bool bBlueprintPlacesGoal = BlueprintGoalSpawner && !BlueprintGoalSpawner->HasAnyFunctionFlags(FUNC_Native);
+    if (GoalClass && !bBlueprintPlacesGoal)
     {
         // 「所属するワールドを取得するのOverlapAnyTestByObjectType(」に当てはまる場合だけ実行
         if (GetWorld()->OverlapAnyTestByObjectType(
@@ -1362,7 +1402,7 @@ void ACourtyardISMGenerator::FreezePrototypePlayer(bool Frozen)
 	// 破棄待ちでもないかを調べる（引数：自作の導入エリアActor（EntranceArea））」が成立しない」」かつ
 	// 「オブジェクトが存在し、破棄待ちでもないかを調べる（引数：従来の導入通路Actor（IntroCorridor））」」
 	// に当てはまる場合だけ実行
-    if (Frozen && !IsValid(EntranceArea) && IsValid(IntroCorridor))
+    if (Frozen && !bUsingFallbackLayout && !IsValid(EntranceArea) && IsValid(IntroCorridor))
     {
         return;
     }
