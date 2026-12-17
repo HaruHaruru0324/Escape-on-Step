@@ -50,6 +50,8 @@ Content/Paks/
 
 # Textures
 Escape_on_Step/Content/Textures/
+# BigSizeAssets
+Escape_on_Step/Content/BigSizeAssets/
 
 # ソースアセット（必要に応じて調整）
 SourceArt/**/*.png
