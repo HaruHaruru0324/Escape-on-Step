@@ -1,4 +1,5 @@
-﻿#include "Generation/Courtyard/Layout/CourtyardRoomShapes.h"
+#include "Generation/Courtyard/Layout/CourtyardConnectionLibrary.h"
+#include "Generation/Courtyard/Layout/CourtyardRoomShapes.h"
 /**
  * 中庭ステージの配置データを生成する。ここではメッシュやActorを生成しない。
  * 読み始める場所: BuildOrganicCourtyardPlan の番号付きコメント。
@@ -14,251 +15,243 @@ namespace CourtyardOrganic
     // const FIntPoint Steps[]を、{{1, 0}, {0, 1}, {-1, 0}, {0, -1}}に設定する。
     const FIntPoint Steps[] = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}};
 
-    /** 部屋の外周から、出入口にできる「室内セル・隣接する室外セル・方向」を列挙する。
- * 既存の出入口からマンハッタン距離2未満の候補を避け、同じ場所への接続集中を抑える。
- */
-    TArray<FPort> FindAvailableRoomPorts(const FCourtyardNode& Room,
-        const TMap<FIntPoint, int32>& Owners,
-        const TArray<FIntPoint>& Used,
-        const TSet<FIntPoint>& Roads)
-    {
-        TArray<FPort> Result;
-        const bool bSingleCellRoom = Room.Size == FIntPoint(1, 1) && Room.FloorCells.Num() == 1;
-
-        for (const FIntPoint P : Room.FloorCells)
-        {
-            bool bSeparate = true;
-
-            // 1セル部屋は同じ室内セルから別の面に接続する。通常部屋の入口間隔は維持する。
-            if (!bSingleCellRoom)
-            {
-                for (const FIntPoint U : Used)
-                {
-                    if (FMath::Abs(P.X - U.X) + FMath::Abs(P.Y - U.Y) < 2)
-                    {
-                        bSeparate = false;
-                        break;
-                    }
-                }
-            }
-            if (!bSeparate)
-            {
-                continue;
-            }
-
-            for (int32 Direction = 0; Direction < 4; ++Direction)
-            {
-                const FIntPoint Outside = P + Steps[Direction];
-                // 既に通路がある面を再利用しても出口は増えないため、1セル部屋では除外する。
-                if (!Owners.Contains(Outside) && (!bSingleCellRoom || !Roads.Contains(Outside)))
-                {
-                    Result.Add({P, Outside, Direction});
-                }
-            }
-        }
-        return Result;
-    }
-
     /** 2つの部屋の出入口候補間を、累積コストの小さい順に探索する。
  * Ownersは部屋の床セル→部屋ID、Roadsは既に確保した細道セルの集合。
  * 部屋の内部を横切らず、既存の細道を共有しやすい経路を選ぶ。
  * Out.Cellsには部屋内部を含めず、部屋の間の細道セルだけを順番に格納する。
  */
     bool FindRoomConnectionRoute(int32 A,
-        // B（B）を符号付き32ビット整数として引数で受け取る。
         int32 B,
-        // 部屋の一覧（Rooms）を配列として引数で受け取る。元の値を参照し、コピーしない。
         const TArray<FCourtyardNode>& Rooms,
-        // 床セルから所属部屋を引く表（Owners）をキーで値を引く表として引数で受け取る。元の値を参照し、コピーしない。
         const TMap<FIntPoint, int32>& Owners,
-        // 細道セルの集合（Roads）を重複しない集合として引数で受け取る。元の値を参照し、コピーしない。
         const TSet<FIntPoint>& Roads,
-        // 部屋ごとの使用済み入口（Used）を配列として引数で受け取る。元の値を参照し、コピーしない。
         const TArray<TArray<FIntPoint>>& Used,
-        // 配置盤面の一辺のセル数（Limit）を符号付き32ビット整数として引数で受け取る。
         int32 Limit,
-        // 再現用Seed（Seed）を符号付き32ビット整数として引数で受け取る。
         int32 Seed,
-        // 呼び出し元へ返す結果（Out）を細道経路の候補として引数で受け取る。元の値を参照し、コピーしない。
         FRoute& Out)
     {
-        // 開始側の入口候補（Starts）を右辺から自動判定した型として用意し、既存入口から離れた外周の入口候補を集める（引数：部屋の一覧（Rooms）の「A」に対応する要素、床セルから所属部屋を引く表（Owners）、部屋ごとの使用済み入口（Used）の「A」に対応する要素）で初期化する。
-        auto Starts = FindAvailableRoomPorts(Rooms[A], Owners, Used[A], Roads),
-                   // 到達側の候補または末端数（Ends）を、既存入口から離れた外周の入口候補を集める（引数：部屋の一覧（Rooms）の「B」に対応する要素、床セルから所属部屋を引く表（Owners）、部屋ごとの使用済み入口（Used）の「B」に対応する要素）に設定する。
-                   Ends = FindAvailableRoomPorts(Rooms[B], Owners, Used[B], Roads);
-        // 「「開始側の入口候補（Starts）で、空かを調べる」または「到達側の候補または末端数（Ends）で、空かを調べる」」に当てはまる場合だけ、続く文を実行する。
-        const auto InvalidApproach = [&](const FPort& Port)
-        {
-            return !UCourtyardRoomShapes::CanUseSmallRoomApproachCell(Rooms, Port.Outside);
-        };
-        Starts.RemoveAll(InvalidApproach);
-        Ends.RemoveAll(InvalidApproach);
-        if (Starts.IsEmpty() || Ends.IsEmpty())
+        Out = {};
+        if (!Rooms.IsValidIndex(A) || !Rooms.IsValidIndex(B) || A == B ||
+            !Used.IsValidIndex(A) || !Used.IsValidIndex(B) || Limit <= 0 || Limit > 1024)
         {
             return false;
         }
-        // 到達先に使える室外セル（Targets）を重複しない集合として宣言する。
-        TSet<FIntPoint> Targets;
-        for (const auto& P : Ends)
+
+        bool HasBranch = false;
+        TSet<FIntPoint> Reserved;
+        for (const FIntPoint P : Roads)
         {
-            // 到達先に使える室外セル（Targets）で、要素または対応関係を末尾へ追加する（引数：Pの室外側の隣接セル）。
-            Targets.Add(P.Outside);
+            int32 Degree = 0;
+            // 使用済みトンネルの側面は後続の分岐でも開けない。
+            for (const auto Step : Steps)
+            {
+                const auto Neighbor = P - Step;
+                const bool IsRoom = Owners.Contains(Neighbor);
+                if (!HasBranch && (IsRoom || Roads.Contains(Neighbor))) ++Degree;
+                if (!IsRoom) continue;
+                const FIntPoint SideStep(-Step.Y, Step.X);
+                Reserved.Add(P);
+                Reserved.Add(P + SideStep);
+                Reserved.Add(P - SideStep);
+            }
+            HasBranch |= Degree >= 3;
         }
-        // 外周を迂回できる余白を含む有限の探索盤面を用意する。
-        // 横方向または盤面の一辺（Side）に配置盤面の一辺のセル数（Limit）と9の和を格納する。探索可能な最小セル座標（Low）に-3を格納する。対象の件数（Count）に横方向または盤面の一辺（Side）と横方向または盤面の一辺（Side）の積を格納する。
+
+        // 角と既存入口から離れた位置を優先し、同点付近はSeedでばらけさせる。
+        const auto PortsFor = [&](int32 Id)
+        {
+            TArray<FCourtyardTunnelPort> Ports;
+            UCourtyardConnectionLibrary::CollectNativeTunnelPorts(
+                Id, Rooms, Owners, Roads, Used[Id], Limit, Ports);
+            Ports.RemoveAll([&](const FCourtyardTunnelPort& Port)
+            {
+                if (Reserved.Contains(Port.TunnelCell) || Reserved.Contains(Port.RoadCell)) return true;
+                if (Rooms[Id].FloorCells.Num() == 1) return false;
+                for (auto U : Used[Id])
+                    if ((U - Port.InsideCell).SizeSquared() < 2) return true;
+                return false;
+            });
+            const auto Rank = [&](const FCourtyardTunnelPort& Port)
+            {
+                const auto P = Port.InsideCell;
+                const auto D = Steps[(Port.Direction + 1) % 4];
+                const bool Corner = !Owners.Contains(P + D) || !Owners.Contains(P - D);
+                int32 Distance = 8;
+                for (auto U : Used[Id])
+                    Distance = FMath::Min(Distance, FMath::Abs(U.X-P.X) + FMath::Abs(U.Y-P.Y));
+                return (Corner ? 0 : 5) + 8 - Distance +
+                    int32(HashCombineFast(GetTypeHash(Port.TunnelCell), uint32(Seed)) % 7);
+            };
+            Ports.StableSort([&](const auto& X, const auto& Y) { return Rank(X) < Rank(Y); });
+            return Ports;
+        };
+        const auto Starts = PortsFor(A);
+        const auto Ends = PortsFor(B);
+        if (Starts.IsEmpty() || Ends.IsEmpty()) return false;
+
+        // 直結は退避しておく。分岐を確保した後は従来どおり最短の直結を優先。
+        const auto FindDirect = [&]() -> TArray<FIntPoint>
+        {
+            for (const auto& S : Starts)
+            {
+                for (const auto& E : Ends)
+                {
+                    if ((S.Direction + 2) % 4 != E.Direction) continue;
+                    if (S.TunnelCell == E.TunnelCell) return {S.TunnelCell};
+                    if (S.RoadCell == E.TunnelCell && E.RoadCell == S.TunnelCell)
+                        return {S.TunnelCell, E.TunnelCell};
+                }
+            }
+            return {};
+        };
+        Out = {A, B, FindDirect()};
+        const bool HasDirect = !Out.Cells.IsEmpty();
+        if (HasDirect && HasBranch) return true;
+
+        // 中間の道が別室の壁に触れると、描画時に意図しない開口ができる。
+        const auto CanWalk = [&](FIntPoint P)
+        {
+            if (Owners.Contains(P) || Reserved.Contains(P)) return false;
+            for (const auto D : Steps)
+                if (Owners.Contains(P + D)) return false;
+            return UCourtyardRoomShapes::CanUseSmallRoomApproachCell(Rooms, P);
+        };
+        TMap<FIntPoint, FIntPoint> Roots, Targets;
+        for (const auto& E : Ends)
+            if (CanWalk(E.RoadCell) && !Targets.Contains(E.RoadCell))
+                Targets.Add(E.RoadCell, E.TunnelCell);
+        if (Targets.IsEmpty()) return HasDirect;
+
+        // 分岐が必要な間だけ、既存の屋外道に合流する入口を優先する。
+        // 直結を置き換える候補は短いものだけに絞る。
+        const auto JunctionCost = [&](FIntPoint P)
+        {
+            if (HasBranch || Roads.IsEmpty() || Roads.Contains(P)) return 0;
+            for (auto D : Steps)
+                if (Roads.Contains(P + D)) return 0;
+            return 40;
+        };
         const int32 Side = Limit + 9, Low = -3, Count = Side * Side;
         // Cost: 累積コスト。Previous: 経路を逆向きにたどるための直前セルの添字。
-        // セルまでの累積コスト（Cost）、経路を逆にたどる直前セル（Previous）を、それぞれ配列として用意する。
         TArray<int32> Cost, Previous;
-        // セルまでの累積コスト（Cost）で、指定件数の要素を同じ初期値で埋める（引数：MAX_int32、対象の件数（Count））。
         Cost.Init(MAX_int32, Count);
-        // 経路を逆にたどる直前セル（Previous）で、指定件数の要素を同じ初期値で埋める（引数：INDEX_NONE（未指定を表す-1）、対象の件数（Count））。
         Previous.Init(INDEX_NONE, Count);
-        // 探索が確定したセル（Closed）を配列として宣言する。
         TArray<uint8> Closed;
-        // 探索が確定したセル（Closed）で、指定件数の要素を同じ初期値で埋める（引数：0、対象の件数（Count））。
         Closed.Init(0, Count);
-        // 配列の添字（Index）を、周囲の値を使って判定・計算する小さな関数として定義する。
         const auto Index = [&](FIntPoint P)
         {
-            // PのY成分から探索可能な最小セル座標（Low）を引いた値と横方向または盤面の一辺（Side）の積とPのX成分の和から探索可能な最小セル座標（Low）を引いた値を呼び出し元へ返す。
             return (P.Y - Low) * Side + P.X - Low;
         };
-        // Point（Point）を、周囲の値を使って判定・計算する小さな関数として定義する。
         const auto Point = [&](int32 I)
         {
-            // 2次元の整数セル座標を組み立てる（引数：Iを横方向または盤面の一辺（Side）で割った余りと探索可能な最小セル座標（Low）の和、Iを横方向または盤面の一辺（Side）で割った値と探索可能な最小セル座標（Low）の和）を呼び出し元へ返す。
             return FIntPoint(I % Side + Low, I / Side + Low);
         };
-        // 室内側のセル（Inside）を、周囲の値を使って判定・計算する小さな関数として定義する。
         const auto Inside = [&](FIntPoint P)
         {
-            // 「「「PのX成分が探索可能な最小セル座標（Low）以上」かつ「PのY成分が探索可能な最小セル座標（Low）以上」」かつ「PのX成分が探索可能な最小セル座標（Low）と横方向または盤面の一辺（Side）の和より小さい」」かつ「PのY成分が探索可能な最小セル座標（Low）と横方向または盤面の一辺（Side）の和より小さい」を呼び出し元へ返す。
             return P.X >= Low && P.Y >= Low && P.X < Low + Side && P.Y < Low + Side;
         };
-        // 未確定の探索候補（Open）を配列として宣言する。
         TArray<int32> Open;
         for (const auto& P : Starts)
         {
-            // 「Inside(P.Outside)」に当てはまる場合だけ、続く文を実行する。
-            if (Inside(P.Outside))
+            if (Inside(P.RoadCell) && CanWalk(P.RoadCell))
             {
-                // I（I）を符号付き32ビット整数として用意し、Index(P.Outside)で初期化する。
-                const int32 I = Index(P.Outside);
-                // 「セルまでの累積コスト（Cost）の「I」に対応する要素が0と異なる」に当てはまる場合だけ、続く文を実行する。
-                if (Cost[I] != 0)
+                const int32 I = Index(P.RoadCell);
+                if (Cost[I] == MAX_int32)
                 {
-                    // セルまでの累積コスト（Cost）の「I」に対応する要素を、0に設定する。
-                    Cost[I] = 0;
-                    // 未確定の探索候補（Open）で、要素または対応関係を末尾へ追加する（引数：I）。
+                    Roots.Add(P.RoadCell, P.TunnelCell);
+                    Cost[I] = JunctionCost(P.RoadCell);
                     Open.Add(I);
                 }
             }
         }
-        // 探索の到達先（Goal）を符号付き32ビット整数として用意し、INDEX_NONE（未指定を表す-1）で初期化する。
         int32 Goal = INDEX_NONE;
-        // 「「未確定の探索候補（Open）で、空かを調べる」が成立しない」が成り立つ間、続く文を繰り返す。
+        int32 BestGoalCost = MAX_int32;
         while (!Open.IsEmpty())
         {
             int32 Best = 0;
             for (int32 I = 1; I < Open.Num(); ++I)
             {
-                // 「Cost[Open[I]]がCost[Open[Best]]より小さい」に当てはまる場合だけ、続く文を実行する。
                 if (Cost[Open[I]] < Cost[Open[Best]])
                 {
-                    // 現在の最良候補（Best）を、Iに設定する。
                     Best = I;
                 }
             }
-            // 今回処理する値または位置（Current）を符号付き32ビット整数として用意し、未確定の探索候補（Open）の「現在の最良候補（Best）」に対応する要素で初期化する。
             const int32 Current = Open[Best];
-            // 未確定の探索候補（Open）で、指定添字を末尾要素と入れ替えて取り除く。順序は維持しない（引数：現在の最良候補（Best）、EAllowShrinking::No）。
             Open.RemoveAtSwap(Best, EAllowShrinking::No);
-            // 「探索が確定したセル（Closed）の「今回処理する値または位置（Current）」に対応する要素」に当てはまる場合だけ、続く文を実行する。
             if (Closed[Current])
             {
                 continue;
             }
-            // 探索が確定したセル（Closed）の「今回処理する値または位置（Current）」に対応する要素を、1に設定する。
             Closed[Current] = 1;
-            // P（P）を右辺から自動判定した型として用意し、Point(Current)で初期化する。
             const auto P = Point(Current);
-            // 「到達先に使える室外セル（Targets）で、指定値が登録されているか調べる（引数：P）」に当てはまる場合だけ、続く文を実行する。
-            if (Targets.Contains(P))
+            if (Cost[Current] >= BestGoalCost) break;
+            if (Targets.Contains(P) && Cost[Current] + JunctionCost(P) < BestGoalCost)
             {
-                // 探索の到達先（Goal）を、今回処理する値または位置（Current）に設定する。
                 Goal = Current;
-                break;
+                BestGoalCost = Cost[Current] + JunctionCost(P);
+                if (BestGoalCost == Cost[Current]) break;
             }
             for (auto Step : Steps)
             {
-                // Q（Q）を右辺から自動判定した型として用意し、Pと隣接セルへ進む差分（Step）の和で初期化する。
                 const auto Q = P + Step;
-                // 「「「Inside(Q)」が成立しない」または「床セルから所属部屋を引く表（Owners）で、指定値が登録されているか調べる（引数：Q）」」に当てはまる場合だけ、続く文を実行する。
-                if (!Inside(Q) || Owners.Contains(Q) ||
-                    !UCourtyardRoomShapes::CanUseSmallRoomApproachCell(Rooms, Q))
+                if (!Inside(Q) || !CanWalk(Q))
                 {
                     continue;
                 }
-                // J（J）を符号付き32ビット整数として用意し、Index(Q)で初期化する。
                 const int32 J = Index(Q);
-                // 「探索が確定したセル（Closed）の「J」に対応する要素」に当てはまる場合だけ、続く文を実行する。
                 if (Closed[J])
                 {
                     continue;
                 }
-                // 座標とSeedから求める経路コストの変化（Noise）を符号なし32ビット整数として用意し、2つのハッシュ値を組み合わせる（引数：値に対応するハッシュを求める（引数：Q）、符号なし32ビット整数へ変換する（引数：再現用Seed（Seed）））で初期化する。
                 const uint32 Noise = HashCombineFast(GetTypeHash(Q), uint32(Seed));
                 // 同方向へ連続したセル数（Run）に1を格納する。直進の長さを逆に調べるセル添字（Back）に今回処理する値または位置（Current）を格納する。
                 int32 Run = 1, Back = Current;
-                // 「経路を逆にたどる直前セル（Previous）の「直進の長さを逆に調べるセル添字（Back）」に対応する要素がINDEX_NONE（未指定を表す-1）と異なる」、かつ次行の条件が成り立つ間、続く文を繰り返す。
                 while (Previous[Back] != INDEX_NONE &&
-                       // この行では「Point(Back)からPoint(Previous[Back])を引いた値が隣接セルへ進む差分（Step）と等しい」かつ「同方向へ連続したセル数（Run）が6より小さい」を指定し、前後の行の計算・呼び出しへつなげる。
                        Point(Back) - Point(Previous[Back]) == Step && Run < 6)
                 {
                     ++Run;
-                    // 直進の長さを逆に調べるセル添字（Back）を、経路を逆にたどる直前セル（Previous）の「直進の長さを逆に調べるセル添字（Back）」に対応する要素に設定する。
                     Back = Previous[Back];
                 }
                 // 既存の道は10、新しい道は12～18。6セル以上の直進には45を追加して曲がりやすくする。
-                // 隣接セルを通る場合の累積コスト（NextCost）を符号付き32ビット整数として用意し、で初期化する。
                 const int32 NextCost =
-                    // セルまでの累積コスト（Cost）の「今回処理する値または位置（Current）」に対応する要素と「細道セルの集合（Roads）で、指定値が登録されているか調べる（引数：Q）」なら10、そうでなければ12と座標とSeedから求める経路コストの変化（Noise）を7で割った余りの和の和と「同方向へ連続したセル数（Run）が6以上」なら45、そうでなければ0の和。
                     Cost[Current] + (Roads.Contains(Q) ? 10 : 12 + Noise % 7) + (Run >= 6 ? 45 : 0);
-                // 「隣接セルを通る場合の累積コスト（NextCost）がセルまでの累積コスト（Cost）の「J」に対応する要素より小さい」に当てはまる場合だけ、続く文を実行する。
                 if (NextCost < Cost[J])
                 {
-                    // 「セルまでの累積コスト（Cost）の「J」に対応する要素がMAX_int32と等しい」に当てはまる場合だけ、続く文を実行する。
                     if (Cost[J] == MAX_int32)
                     {
-                        // 未確定の探索候補（Open）で、要素または対応関係を末尾へ追加する（引数：J）。
                         Open.Add(J);
                     }
-                    // セルまでの累積コスト（Cost）の「J」に対応する要素を、隣接セルを通る場合の累積コスト（NextCost）に設定する。
                     Cost[J] = NextCost;
-                    // 経路を逆にたどる直前セル（Previous）の「J」に対応する要素を、今回処理する値または位置（Current）に設定する。
                     Previous[J] = Current;
                 }
             }
         }
-        // 「探索の到達先（Goal）がINDEX_NONE（未指定を表す-1）と等しい」に当てはまる場合だけ、続く文を実行する。
-        if (Goal == INDEX_NONE)
-        {
-            return false;
-        }
-        // 到達セルから出発側まで逆にたどり、最後に配列を出発→到達の順へ反転する。
-        // 呼び出し元へ返す結果（Out）を、{A, B, {}}に設定する。
-        Out = {A, B, {}};
+        if (Goal == INDEX_NONE) return HasDirect;
+
+        TArray<FIntPoint> Path;
+        const int32 MaxLength = HasDirect ? 8 : 16;
         for (int32 I = Goal; I != INDEX_NONE; I = Previous[I])
         {
-            // 呼び出し元へ返す結果（Out）のセル列で、要素または対応関係を末尾へ追加する（引数：Point(I)）。
-            Out.Cells.Add(Point(I));
+            Path.Add(Point(I));
+            if (Path.Num() + 2 > MaxLength) return HasDirect;
         }
-        // 経路配列の順番を逆転する（引数：呼び出し元へ返す結果（Out）のセル列）。
-        Algo::Reverse(Out.Cells);
-        // 部屋間の1接続が長い移動だけの区間にならないよう、16セルを上限とする。
-        // 呼び出し元へ返す結果（Out）のセル列で、要素数を得るが16以下を呼び出し元へ返す。
-        return Out.Cells.Num() <= 16;
+        Algo::Reverse(Path);
+        const auto First = Roots.FindChecked(Path[0]);
+        const auto Last = Targets.FindChecked(Path.Last());
+        if (First == Last) return HasDirect;
+        Path.Insert(First, 0);
+        Path.Add(Last);
+
+        // 曲がった先が自分のトンネル側面に接していないか確認する。
+        for (int32 I : {0, Path.Num() - 1})
+        {
+            const auto D = Path[I == 0 ? 1 : I - 1] - Path[I];
+            const FIntPoint Lateral(-D.Y, D.X);
+            if (Path.Contains(Path[I] + Lateral) || Path.Contains(Path[I] - Lateral))
+                return HasDirect;
+        }
+        Out.Cells = MoveTemp(Path);
+        return true;
     }
 
     /** 道を作る前に、部屋を平行移動して配置全体の空白を減らす。
@@ -434,8 +427,8 @@ bool UCourtyardLayoutLibrary::BuildOrganicCourtyardPlan(
     // ① 設定から塊の個数を決める。標準12個、許容範囲は9～24個。
     // 必要な広い空間の数（Wanted）を符号付き32ビット整数として用意し、指定した最小値と最大値の範囲へ収める（引数：生成設定（Settings）の広い空間を何個作るかの基準、9、24）で初期化する。
     const int32 Wanted = FMath::Clamp(Settings.StreetCount, 9, 24);
-    // 接続条件を緩めずに作り直す。無限ループを防ぐため、全体の再試行は最大24回。
-    for (int32 Attempt = 0; Attempt < 24; ++Attempt)
+    // 接続条件を緩めずに作り直す。無限ループを防ぐため、全体の再試行は最大64回。
+    for (int32 Attempt = 0; Attempt < 64; ++Attempt)
     {
         // 再現可能な乱数生成器（Random）を、括弧内の値を使って再現可能な乱数生成器として初期化する。
         FRandomStream Random(Seed + Attempt * 7919);
@@ -549,7 +542,8 @@ bool UCourtyardLayoutLibrary::BuildOrganicCourtyardPlan(
         }
         // ③ 部屋の形を保って内側へ寄せ、移動後の床セル→部屋ID対応を作り直す。
         // 部屋の形を保って位置を詰める（引数：生成結果（Plan）の広い空間の一覧、配置盤面の一辺のセル数（Limit）、再現用Seed（Seed））。
-        CompactRooms(Plan.Nodes, Limit, Seed);
+        // 密集配置で入口を2面取れない場合、再試行の一部は詰める前の余白を使う。
+        if (Attempt % 3 != 2) CompactRooms(Plan.Nodes, Limit, Seed);
         Owners.Reset();
         for (const auto& Node : Plan.Nodes)
         {

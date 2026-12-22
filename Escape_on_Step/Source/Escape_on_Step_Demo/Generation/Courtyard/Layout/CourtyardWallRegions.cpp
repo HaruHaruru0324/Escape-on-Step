@@ -1,4 +1,4 @@
-﻿#include "Generation/Courtyard/Layout/CourtyardWallRegions.h"
+#include "Generation/Courtyard/Layout/CourtyardWallRegions.h"
 
 namespace
 {
@@ -50,6 +50,51 @@ FCourtyardWallRegions CourtyardWallRegions::Build(const FCourtyardPlan& Plan, co
             Tunnel.To=Floors.FindChecked(P+Step)->NodeId;
             Tunnel.Cells.Add(P);Tunnel.bAlley=false;Tunnel.Direction=Direction;Tunnel.Axis=Direction%2;
             Result.AddedTunnels.Add(P,MoveTemp(Tunnel));
+        }
+    }
+
+    // 曲がったリンク全体は屋外道のまま保持し、両端だけを直線モジュールにする。
+    if (Plan.bOrganicLayout)
+    {
+        for (const auto& Route : Plan.Links)
+        {
+            if (!Route.bAlley || Route.Cells.IsEmpty()) continue;
+            const int32 Count = Route.Cells.Num();
+            for (int32 End = 0; End < 2; ++End)
+            {
+                const int32 Id = End == 0 ? Route.From : Route.To;
+                const auto P = Route.Cells[End == 0 ? 0 : Count-1];
+                const auto* Floor = Floors.Find(P);
+                if (!Floor || (*Floor)->Kind == ECourtyardCellKind::Tunnel) continue;
+                for (int32 D = 0; D < 4; ++D)
+                {
+                    const auto Step = WallRegionSteps[D];
+                    const auto* Room = Floors.Find(P-Step);
+                    if (!Room || (*Room)->NodeId != Id) continue;
+                    const FIntPoint Side(-Step.Y, Step.X);
+                    if (!Floors.Contains(P+Step) || Floors.Contains(P+Side) || Floors.Contains(P-Side) ||
+                        ProtectedCells.Contains(P) || (Count > 1 && Route.Cells[End == 0 ? 1 : Count-2] != P+Step))
+                        continue;
+
+                    FCourtyardLink Segment;
+                    Segment.From = Id;
+                    Segment.To = End == 0 ? Route.To : Route.From;
+                    Segment.Direction = D;
+                    Segment.Axis = D % 2;
+                    Segment.Cells.Add(P);
+                    // 2マス直結は一体として扱い、内部に開口を重ねない。
+                    if (Count == 2 && Floors.Contains(P+Step*2) &&
+                        Floors.FindChecked(P+Step*2)->NodeId == Segment.To &&
+                        !Floors.Contains(P+Step+Side) && !Floors.Contains(P+Step-Side))
+                        Segment.Cells.Add(P+Step);
+                    for (auto Cell : Segment.Cells)
+                    {
+                        RequiredTunnels.Add(Cell);
+                        Result.AddedTunnels.Add(Cell, Segment);
+                    }
+                    break;
+                }
+            }
         }
     }
 
@@ -254,11 +299,12 @@ FCourtyardWallRegions CourtyardWallRegions::Build(const FCourtyardPlan& Plan, co
         const auto& Tunnel = Pair.Value;
         if (Pair.Key != Tunnel.Cells[0]) continue;
         const FIntPoint Step = WallRegionSteps[Tunnel.Direction];
+        // 2連の場合は後半だけが必須のこともある。区間全体で判定する。
+        if (Tunnel.Cells.ContainsByPredicate(
+            [&RequiredTunnels](FIntPoint Cell) { return RequiredTunnels.Contains(Cell); })) continue;
         const int32 A = RegionByCell.FindChecked(Tunnel.Cells[0] - Step);
         const int32 B = RegionByCell.FindChecked(Tunnel.Cells.Last() + Step);
-        const bool bRequired = Tunnel.Cells.ContainsByPredicate(
-            [&RequiredTunnels](FIntPoint Cell) { return RequiredTunnels.Contains(Cell); });
-        if (A == B && !bRequired)
+        if (A == B)
         {
             const int32 Owner = Result.StyleOwnerByCell.FindChecked(Tunnel.Cells[0] - Step);
             for (const FIntPoint Cell : Tunnel.Cells)

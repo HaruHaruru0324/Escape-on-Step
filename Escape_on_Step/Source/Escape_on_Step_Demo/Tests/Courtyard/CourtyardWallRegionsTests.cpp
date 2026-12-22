@@ -1,4 +1,4 @@
-﻿#if WITH_DEV_AUTOMATION_TESTS
+#if WITH_DEV_AUTOMATION_TESTS
 #include "Generation/Courtyard/Layout/CourtyardWallRegions.h"
 #include "Misc/AutomationTest.h"
 #include "Generation/Courtyard/ISM/CourtyardISMGenerator.h"
@@ -217,12 +217,30 @@ bool FCourtyardWallRegionsTest::RunTest(const FString&)
                 }
             }
         }
+        for (const auto& Link : Plan.Links)
+        {
+            if (!Link.bAlley || Link.Cells.IsEmpty()) continue;
+            TestTrue(TEXT("Both outdoor ends have tunnels"),
+                Regions.AddedTunnels.Contains(Link.Cells[0]) &&
+                Regions.AddedTunnels.Contains(Link.Cells.Last()));
+        }
         for (const auto& Pair : Regions.AddedTunnels)
         {
             const auto P = Pair.Key;
             const auto Step = TestSteps[Pair.Value.Direction];
             const FIntPoint Side(-Step.Y, Step.X);
-            TestEqual(TEXT("Separator length is one cell"), Pair.Value.Cells.Num(), 1);
+            const auto& Segment = Pair.Value.Cells;
+            if (Segment.Num() == 2)
+            {
+                TestTrue(TEXT("Double separator only bridges facing rooms"),
+                    Segment[1] == Segment[0] + Step &&
+                    Floors.FindChecked(Segment[0] - Step)->NodeId != INDEX_NONE &&
+                    Floors.FindChecked(Segment[1] + Step)->NodeId != INDEX_NONE);
+            }
+            else
+            {
+                TestEqual(TEXT("Single outdoor separator"), Segment.Num(), 1);
+            }
             TestTrue(TEXT("Never converts room floor to a tunnel"), Floors.FindChecked(P)->NodeId == INDEX_NONE);
             TestTrue(TEXT("Both tunnel exits have floor"), Floors.Contains(P - Step) && Floors.Contains(P + Step));
             TestFalse(TEXT("No branch on tunnel left"), Floors.Contains(P + Side));

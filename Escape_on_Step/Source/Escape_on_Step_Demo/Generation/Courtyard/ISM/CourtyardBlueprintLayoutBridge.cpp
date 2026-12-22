@@ -49,74 +49,48 @@ void ACourtyardISMGenerator::CompactBlueprintRooms(
 
 /** 2室間の経路候補を返す。接続する室の選択や、入口・周回の最低条件はBPの責務。 */
 bool ACourtyardISMGenerator::FindBlueprintRoomRoute(int32 FromRoom,
-    // 接続先の部屋IDを受け取る。部屋配列の有効な添字である必要がある。
     int32 ToRoom,
-    // 各部屋の形と床セルを入力として読み、通路が部屋内を横切らないようにする。
     const TArray<FCourtyardNode>& Rooms,
-    // 床セルから所属部屋を引く表（Owners）をキーで値を引く表として引数で受け取る。元の値を参照し、コピーしない。
     const TMap<FIntPoint, int32>& Owners,
-    // 既存の細道セルを読み、使える道は共有する経路探索の入力にする。
     const TMap<FIntPoint, bool>& RoadCells,
-    // 使用済みの入口セルと所属部屋を受け取り、近すぎる入口を避ける。
     const TMap<FIntPoint, int32>& UsedEntrances,
-    // 部屋を配置した盤面の一辺のセル数を受け取り、探索範囲の基準にする。
     int32 Limit,
-    // この経路のコストを再現するためのSeedを受け取る。
     int32 LayoutSeed,
-    // 出力：接続元・接続先と、見つかった経路セルを既存のBP向け構造体で返す。
     FCourtyardLink& Route)
 {
-    // 無効な入力でも前回の経路を返さないよう、出力を最初に空へ戻す。
-    // 出力を空の経路へ初期化し、入力不正や探索失敗時に前回の経路を残さない。
     Route = FCourtyardLink();
 
-    // 開始・接続先が配列内に存在するか、同じ部屋同士を指定していないかを確認する。
     if (!Rooms.IsValidIndex(FromRoom) || !Rooms.IsValidIndex(ToRoom) || FromRoom == ToRoom ||
-        // 配置範囲が正でない場合も不正な入力として探索を中止する。
         Limit <= 0)
     {
         return false;
     }
 
-    // BPのMap形式を元の経路探索の入力形式へ変換する。
-    // 細道セルの集合（Roads）を重複しない集合として宣言する。
+    // BPのMapでは値に関係なくキーが存在すれば道路として扱う。
     TSet<FIntPoint> Roads;
-    // 既存細道の対応表から、座標のキーを1件ずつ取り出す。
+    Roads.Reserve(RoadCells.Num());
     for (const auto& Entry : RoadCells)
     {
-        // 座標を集合に登録し、元のC++探索が細道の存在を素早く判定できるようにする。
         Roads.Add(Entry.Key);
     }
 
-    // 部屋ごとの使用済み入口。近すぎる入口が同じ壁へ集中するのを避ける。
-    // 部屋IDごとに、使用済み入口の座標配列を持つ二重配列を用意する。
     TArray<TArray<FIntPoint>> Used;
-    // 部屋の数だけ内側の配列を用意し、部屋IDを添字として使えるようにする。
     Used.SetNum(Rooms.Num());
-    // BP形式の「使用済み入口セル→部屋ID」の対応表を1件ずつ読む。
     for (const auto& Entry : UsedEntrances)
     {
-        // 記録された部屋IDが有効な配列添字か確認し、範囲外アクセスを避ける。
-        if (Used.IsValidIndex(Entry.Value))
+        if (Entry.Value == FromRoom || Entry.Value == ToRoom)
         {
-            // この入口セルを、その所属部屋の使用済み入口一覧へ追加する。
             Used[Entry.Value].Add(Entry.Key);
         }
     }
 
-    // 重い探索は共有実装へ任せる。失敗時は空のRouteとfalseを返す。
-    // 共有するC++探索の出力形式で、経路候補を受け取る変数を作る。
     CourtyardOrganic::FRoute Candidate;
-    // 2室間をつなぐ探索を実行し、有効な長さの経路が見つからなければ失敗を返す。
     if (!CourtyardOrganic::FindRoomConnectionRoute(
-            // 部屋・床の所有者・既存細道・使用済み入口・探索範囲・Seedを渡し、経路を受け取る。
             FromRoom, ToRoom, Rooms, Owners, Roads, Used, Limit, LayoutSeed, Candidate))
     {
         return false;
     }
 
-    // 候補だけ返す。RoadCellsや部屋同士の接続状態をここで書き換えない。
-    // Routeの各項目を、以下で計算・取得した値へまとめて設定する。
     Route.From = FromRoom;
     Route.To = ToRoom;
     Route.Cells = MoveTemp(Candidate.Cells);

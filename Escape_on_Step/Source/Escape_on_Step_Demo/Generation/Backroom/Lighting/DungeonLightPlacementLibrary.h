@@ -32,6 +32,25 @@ public:
 		bool bCheckPlacementCollision = true);
 
 	/**
+	* 通常のライト配置完了後に、
+	* ライトが存在しない部屋の追加配置位置を求める
+	* 
+	* 部屋ごとに配置可能な床座標の平均を求め、その平均に最も近い実際の床を選択する
+	* 
+	* 通路は補助ライトの対象外。ライトそのものの生成はBPで行う
+	*/
+	UFUNCTION(BlueprintCallable, Category="Dugeon|Lighting", meta=(DisplayName = "Plan Missing Room Light Positions"))
+	static const TArray<FVector> PlanMissingRoomLightPositions(
+		const TArray<int32>&	GridRoomIds,
+		const TArray<FVector>&	CandidateWorldPositions,
+		const TArray<int32>&	CandidateRegionIds,
+		const TArray<FVector>&	ExistingLightWorldPositions,
+		int32					MapWidth,
+		double					GridSize,
+		int32&					MissingRoomCount,
+		int32					MinRoomCells					= 1);
+
+	/**
 	 * Greedy farthest-point sampling in world XY. Returned Z values are preserved.
 	 * MaxNewLights counts NEW corridor lights, excluding ExistingLightWorldPositions.
 	 * Exact XY duplicates are collapsed (lowest Z wins); existing XY positions are excluded.
@@ -43,11 +62,11 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Dungeon|Lighting",
 		meta = (DisplayName = "Plan Corridor Light Positions", AdvancedDisplay = "MaxDistanceEvaluations"))
-	static TArray<FVector> PlanCorridorLightPositions(
-		const TArray<FVector>& CandidateWorldPositions,
-		const TArray<FVector>& ExistingLightWorldPositions,
-		double MinLightDistance,
-		int32 MaxNewLights,
-		bool& bBudgetExhausted,
-		int64 MaxDistanceEvaluations = 2000000);
+	static TArray<FVector>		PlanCorridorLightPositions(
+		const TArray<FVector>&	CandidateWorldPositions,
+		const TArray<FVector>&	ExistingLightWorldPositions,
+		double					MinLightDistance,
+		int32					MaxNewLights,
+		bool&					bBudgetExhausted,
+		int64					MaxDistanceEvaluations = 2000000);
 };

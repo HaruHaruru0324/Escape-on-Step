@@ -26,71 +26,37 @@ namespace
         }
         return Seen.Num() == Floor.Num();
     }
+
+    bool HasTwoCellWidth(const TSet<FIntPoint>& Floor)
+    {
+        for (const auto P : Floor)
+        {
+            bool Supported = false;
+            for (int32 X : {-1, 1})
+            {
+                for (int32 Y : {-1, 1})
+                {
+                    Supported |= Floor.Contains(P + FIntPoint(X, 0)) &&
+                                 Floor.Contains(P + FIntPoint(0, Y)) &&
+                                 Floor.Contains(P + FIntPoint(X, Y));
+                }
+            }
+            if (!Supported)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 }
 
 TArray<FIntPoint> UCourtyardRoomShapes::MakeHybridRoomFloor(
     const TArray<FIntPoint>& OriginalFloor, int32 LayoutSeed, int32 RoomId, int32 NarrowingLength)
 {
-    TSet<FIntPoint> Floor(OriginalFloor);
-    struct FStrip
-    {
-        TArray<FIntPoint> Cells;
-    };
-    TArray<FStrip> Strips;
-
-    // 外側の1列だけを削れる直線部分を探す。両端と曲がり角は幅2セルのまま残す。
-    for (int32 Direction = 0; Direction < 4; ++Direction)
-    {
-        const auto Inward = Steps[Direction];
-        const FIntPoint Along(-Inward.Y, Inward.X);
-        const auto CanNarrow = [&](FIntPoint P)
-        {
-            return Floor.Contains(P) && !Floor.Contains(P - Inward) &&
-                   Floor.Contains(P + Inward) && !Floor.Contains(P + Inward * 2) &&
-                   Floor.Contains(P - Along) && Floor.Contains(P + Along) &&
-                   Floor.Contains(P + Inward - Along) && Floor.Contains(P + Inward + Along);
-        };
-        for (const auto P : OriginalFloor)
-        {
-            if (!CanNarrow(P) || CanNarrow(P - Along))
-            {
-                continue;
-            }
-            FStrip Strip;
-            for (FIntPoint Q = P; CanNarrow(Q); Q += Along)
-            {
-                Strip.Cells.Add(Q);
-            }
-            Strips.Add(MoveTemp(Strip));
-        }
-    }
-    if (Strips.IsEmpty() || NarrowingLength <= 0)
-    {
-        return OriginalFloor;
-    }
-
-    FRandomStream Random(int32(HashCombineFast(GetTypeHash(LayoutSeed), GetTypeHash(RoomId))));
-    const FStrip& Strip = Strips[Random.RandRange(0, Strips.Num() - 1)];
-    const int32 Count = FMath::Min(FMath::Clamp(NarrowingLength, 1, 3), Strip.Cells.Num());
-    const int32 Start = Random.RandRange(0, Strip.Cells.Num() - Count);
-    for (int32 Index = 0; Index < Count; ++Index)
-    {
-        Floor.Remove(Strip.Cells[Start + Index]);
-    }
-    // 将来別の形状を入力しても、床を切断する削り方は採用しない。
-    if (!Connected(Floor))
-    {
-        return OriginalFloor;
-    }
-    TArray<FIntPoint> Result;
-    for (const auto P : OriginalFloor)
-    {
-        if (Floor.Contains(P))
-        {
-            Result.Add(P);
-        }
-    }
-    return Result;
+    // BPの既存ノードとの互換性のため入口は残す。
+    // 通常区画は生成元の幅2セルを維持し、1セルへの削り込みは行わない。
+    // 1×1小部屋や区画間の接続経路を拡大する処理ではない。
+    return OriginalFloor;
 }
 
 int32 UCourtyardRoomShapes::FillEnclosedRoomHoles(FCourtyardPlan& Plan)
@@ -103,6 +69,8 @@ int32 UCourtyardRoomShapes::FillEnclosedRoomHoles(FCourtyardPlan& Plan)
     int32 Filled = 0;
     for (auto& Node : Plan.Nodes)
     {
+        // 他区画が近くにあっても、自室の外へ開くU字のくぼみは埋めない。
+        const TSet<FIntPoint> RoomFloor(Node.FloorCells);
         const FIntPoint Min = Node.Min - FIntPoint(1, 1);
         const FIntPoint Max = Node.Min + Node.Size;
         if (int64(Node.Size.X + 2) * (Node.Size.Y + 2) > 262144)
@@ -118,7 +86,7 @@ int32 UCourtyardRoomShapes::FillEnclosedRoomHoles(FCourtyardPlan& Plan)
             for (int32 Y = Min.Y; Y <= Max.Y; ++Y)
             {
                 const FIntPoint P(X, Y);
-                if ((X == Min.X || X == Max.X || Y == Min.Y || Y == Max.Y) && !Floor.Contains(P))
+                if ((X == Min.X || X == Max.X || Y == Min.Y || Y == Max.Y) && !RoomFloor.Contains(P))
                 {
                     Outside.Add(P);
                     Queue.Add(P);
@@ -131,7 +99,7 @@ int32 UCourtyardRoomShapes::FillEnclosedRoomHoles(FCourtyardPlan& Plan)
             {
                 const auto Next = Queue[Head] + Step;
                 if (Next.X >= Min.X && Next.X <= Max.X && Next.Y >= Min.Y && Next.Y <= Max.Y &&
-                    !Floor.Contains(Next) && !Outside.Contains(Next))
+                    !RoomFloor.Contains(Next) && !Outside.Contains(Next))
                 {
                     Outside.Add(Next);
                     Queue.Add(Next);
@@ -286,13 +254,15 @@ int32 UCourtyardRoomShapes::RemovePlainRectangularRooms(FCourtyardPlan& Plan, co
                 const bool AlongX = Inward.X != 0;
                 const int32 Length = AlongX ? Node.Size.X : Node.Size.Y;
                 const int32 SideLength = AlongX ? Node.Size.Y : Node.Size.X;
-                for (int32 Offset = 0; Offset + 1 < SideLength; ++Offset)
+                // 幅1・2の切り欠きを比較し、残る床が幅2セルを保つものだけ採用する。
+                for (int32 CutWidth = 1; CutWidth <= 2; ++CutWidth)
+                for (int32 Offset = 0; Offset + CutWidth <= SideLength; ++Offset)
                 {
                     for (int32 Depth = 1; Depth <= FMath::Min(4, Length - 1); ++Depth)
                     {
                         TArray<FIntPoint> Remove;
                         bool Safe = true;
-                        for (int32 Side = 0; Side < 2 && Safe; ++Side)
+                        for (int32 Side = 0; Side < CutWidth && Safe; ++Side)
                         {
                             FIntPoint Edge = Node.Min;
                             if (AlongX)
@@ -334,7 +304,7 @@ int32 UCourtyardRoomShapes::RemovePlainRectangularRooms(FCourtyardPlan& Plan, co
                         {
                             Candidate.Remove(P);
                         }
-                        if (!Connected(Candidate))
+                        if (!Connected(Candidate) || !HasTwoCellWidth(Candidate))
                         {
                             continue;
                         }
@@ -368,6 +338,131 @@ int32 UCourtyardRoomShapes::RemovePlainRectangularRooms(FCourtyardPlan& Plan, co
         Changed += NodeChanged;
     }
     return Changed;
+}
+
+/** 原点基準で部屋の床を作る */
+bool UCourtyardRoomShapes::BuildRoomFloorShape(
+	ECourtyardRoomFloorShape	Shape, 
+	FIntPoint					BaseSize,
+	int32						QuarterTurns, 
+	FIntPoint&					ActualSize,
+	TArray<FIntPoint>&			LocalFloorCells)
+{
+	ActualSize = FIntPoint::ZeroValue;
+	LocalFloorCells.Reset();
+
+	constexpr int32 LaneWidth = 2;
+
+	if (Shape == ECourtyardRoomFloorShape::Small)
+	{
+		BaseSize = FIntPoint(1, 1);
+	}
+	else
+	{
+		// 不正な寸法や、極端に大きい配列をはじく
+		if (BaseSize.X < 0 || BaseSize.Y < 0 ||
+			BaseSize.X >= 128 || BaseSize.Y >= 128)
+		{
+			return false;
+		}
+
+		switch (Shape)
+		{
+			// 使わない
+		case ECourtyardRoomFloorShape::Small:
+			break;
+		case ECourtyardRoomFloorShape::Rectanble:
+			// 正方形は認めず、短辺2の長方形に限定
+			if (FMath::Min(BaseSize.X, BaseSize.Y) != LaneWidth ||
+				FMath::Max(BaseSize.X, BaseSize.Y) <= LaneWidth)
+			{
+				return false;
+			}
+			break;
+		case ECourtyardRoomFloorShape::LShape:
+			// 両方向に曲がりとして認識できる長さを確保する
+			if (BaseSize.X < LaneWidth * 2 ||
+				BaseSize.Y < LaneWidth * 2)
+			{
+				return false;
+			}
+			break;
+		case ECourtyardRoomFloorShape::UShape:
+			// 上下の帯が重ならず、間に空白を残せる寸法が必要
+			if (BaseSize.X < LaneWidth * 2 ||
+				BaseSize.Y < LaneWidth * 2 + 1)
+			{
+				return false;
+			}
+			break;
+		default:
+			return false;
+			break;
+		}
+	}
+
+	// 下側の帯と上側の帯を組み合わせ、U字だけ上側も追加する
+	for (int32 X = 0; X < BaseSize.X; ++X)
+	{
+		for (int32 Y = 0; Y < BaseSize.Y; ++Y)
+		{
+			bool bInclude = false;
+
+			switch (Shape)
+			{
+			case ECourtyardRoomFloorShape::Small:
+			case ECourtyardRoomFloorShape::Rectanble:
+				bInclude = true;
+				break;
+			case ECourtyardRoomFloorShape::LShape:
+				bInclude = Y < LaneWidth || X >= BaseSize.X - LaneWidth;
+				break;
+			case ECourtyardRoomFloorShape::UShape:
+				bInclude = Y < LaneWidth || X >= BaseSize.X - LaneWidth || Y >= BaseSize.Y - LaneWidth;
+				break;
+			default:
+				break;
+			}
+			if (bInclude)
+			{
+				LocalFloorCells.Add(FIntPoint(X, Y));
+			}
+		}
+	}
+
+	ActualSize = BaseSize;
+
+	// 長方形でも座標が外形の範囲内に収まるように回転する
+	const int32 Turns = ((QuarterTurns % 4) + 4) % 4;
+
+	for (int32 Turn = 0; Turn < Turns; ++Turn)
+	{
+		const int32 PreviousHeight = ActualSize.Y;
+
+		for (FIntPoint& Cell : LocalFloorCells)
+		{
+			Cell = FIntPoint(PreviousHeight - 1 - Cell.Y, Cell.X);
+		}
+		ActualSize = FIntPoint(ActualSize.Y, ActualSize.X);
+	}
+
+	return !LocalFloorCells.IsEmpty();
+}
+
+/** 原点基準の床セルを、部屋の配置座標へ移動する */
+TArray<FIntPoint> UCourtyardRoomShapes::OffsetRoomFloorCells(
+	const TArray<FIntPoint>&	LocalFloorCells,
+	FIntPoint					RoomPosition)
+{
+	TArray<FIntPoint> Result;
+	Result.Reserve(LocalFloorCells.Num());
+
+	for (const FIntPoint& Cell : LocalFloorCells)
+	{
+		Result.Add(Cell + RoomPosition);
+	}
+
+	return Result;
 }
 
 bool UCourtyardRoomShapes::CanUseSmallRoomApproachCell(const TArray<FCourtyardNode>& Rooms, FIntPoint Cell)

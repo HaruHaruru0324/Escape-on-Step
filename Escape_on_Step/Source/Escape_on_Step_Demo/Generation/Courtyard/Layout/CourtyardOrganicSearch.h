@@ -3,15 +3,6 @@
 
 namespace CourtyardOrganic
 {
-    // 部屋の出入口候補を、室内セル・室外セル・方向の組として表す型を宣言する。
-    struct FPort
-    {
-        // Insideに部屋内の床セル、Outsideにその外側へ1マス進んだセルを保持する。
-        FIntPoint Inside, Outside;
-        // 室内セルから室外セルへ向かう方向番号を、0=東・1=北・2=西・3=南で保持する。
-        int32 Direction;
-    };
-
     // 2室間の経路探索の結果を、接続元・接続先・セル列で表す型を宣言する。
     struct FRoute
     {

@@ -1,4 +1,4 @@
-#if WITH_DEV_AUTOMATION_TESTS
+﻿#if WITH_DEV_AUTOMATION_TESTS
 #include "Generation/Courtyard/Layout/CourtyardRoomShapes.h"
 #include "Misc/AutomationTest.h"
 
@@ -34,7 +34,7 @@ bool FCourtyardRoomShapesTest::RunTest(const FString&)
                 for (int32 Seed = 0; Seed < 8; ++Seed)
                 {
                     const auto Hybrid = UCourtyardRoomShapes::MakeHybridRoomFloor(Original, Seed, 3);
-                    TestTrue(TEXT("Hybrid narrows a short section"), Hybrid.Num() < Original.Num());
+                    TestTrue(TEXT("Bent room keeps its original footprint"), Hybrid == Original);
                     TestTrue(TEXT("Only a short section is narrowed"), Original.Num() - Hybrid.Num() <= 2);
                     TestTrue(TEXT("Hybrid is deterministic"), Hybrid == UCourtyardRoomShapes::MakeHybridRoomFloor(Original, Seed, 3));
                     TSet<FIntPoint> Floor(Hybrid);
@@ -50,8 +50,8 @@ bool FCourtyardRoomShapesTest::RunTest(const FString&)
                         Thick |= Floor.Contains(P + FIntPoint(1, 0)) && Floor.Contains(P + FIntPoint(0, 1)) &&
                                  Floor.Contains(P + FIntPoint(1, 1));
                     }
-                    TestTrue(TEXT("Contains both narrow and wide parts"), Thin && Thick);
-                    HybridCount += Thin && Thick;
+                    TestTrue(TEXT("Normal room retains wide paths without thin sections"), !Thin && Thick);
+                    HybridCount += !Thin && Thick;
                 }
             }
         }
@@ -89,6 +89,17 @@ bool FCourtyardRoomShapesTest::RunTest(const FString&)
     Open.Nodes[0].FloorCells.RemoveAll([](FIntPoint P) { return P.X < 4 && P.Y > 1 && P.Y < 4; });
     TestEqual(TEXT("Open U notch remains open"), UCourtyardRoomShapes::FillEnclosedRoomHoles(Open), 0);
 
+    FCourtyardPlan NeighborClosed = Open;
+    for (int32 Y = 2; Y <= 3; ++Y)
+    {
+        FCourtyardCell Other;
+        Other.Position = FIntPoint(-1, Y);
+        Other.NodeId = 99;
+        NeighborClosed.Cells.Add(Other);
+    }
+    TestEqual(TEXT("Nearby room must not fill another room's open notch"),
+        UCourtyardRoomShapes::FillEnclosedRoomHoles(NeighborClosed), 0);
+
     int32 FilledInLayouts = 0;
     for (int32 Seed = 0; Seed < 16; ++Seed)
     {
@@ -115,6 +126,16 @@ bool FCourtyardRoomShapesTest::RunTest(const FString&)
                         }
                     }
                     TestFalse(TEXT("No broad empty 3x3 square in a room"), Plain);
+                    if (Room.FloorCells.Num() > 1)
+                    {
+                        bool Supported = false;
+                        for (int32 DX : {-1, 1})
+                            for (int32 DY : {-1, 1})
+                                Supported |= RoomFloor.Contains(P + FIntPoint(DX, 0)) &&
+                                    RoomFloor.Contains(P + FIntPoint(0, DY)) &&
+                                    RoomFloor.Contains(P + FIntPoint(DX, DY));
+                        TestTrue(TEXT("Plaza correction must not create a one-cell path"), Supported);
+                    }
                 }
             }
             TestTrue(TEXT("Filled layout retains valid connections and loops"), UCourtyardLayoutLibrary::ValidateOrganicCourtyardPlan(Plan, Error));

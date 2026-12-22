@@ -233,43 +233,27 @@ void ACourtyardISMGenerator::QueueMesh(const FCourtyardISMMesh& Entry)
     ++PrototypeInstances;
 }
 
-/** セル1マス分の床または天井を、使用メッシュの実寸に合わせて配置キューへ加える。 */
+// 床・天井・旧屋内壁は同じメッシュを使う。ピボットのずれもここで補正する。
+static FCourtyardISMMesh MakeCourtyardSurface(UStaticMesh* Mesh, UMaterialInterface* Material,
+    const FTransform& Transform, FVector Center, FVector Size)
+{
+    const auto Bounds = Mesh->GetBounds();
+    const FVector Scale = Size / (Bounds.BoxExtent * 2.0);
+    FCourtyardISMMesh Entry;
+    Entry.Mesh = Mesh;
+    Entry.Materials.Add(Material);
+    Entry.LocalTransform = FTransform(FRotator::ZeroRotator, Center - Bounds.Origin * Scale, Scale) * Transform;
+    return Entry;
+}
+
 void ACourtyardISMGenerator::AddSurface(
-    // Cell（Cell）、float Height、UMaterialInterface* Material、bool Ceilingを、それぞれ2次元の整数セル座標として用意する。
     FIntPoint Cell, float Height, UMaterialInterface* Material, bool Ceiling)
 {
-    // メッシュなどの外接範囲（Bounds）を右辺から自動判定した型として用意し、壁・床・通路の見た目の
-	// 参照データ（Theme）の床に使うメッシュで、メッシュの外接範囲を取得するで初期化する。
-    const auto Bounds = Theme->FloorMesh->GetBounds();
-    // 「メッシュなどの外接範囲（Bounds）の外接Boxの半サイズで、最小端の座標を取得するがの1より小さい」に当てはまる場合だけ実行
-    if (Bounds.BoxExtent.GetMin() < .1)
-    {
-        return;
-    }
-    // Depth（Depth）を単精度の実数として用意し、「床でなく天井を作るかの指定（Ceiling）」なら20.f、そうでなければ12.fで初期化
+    if (Theme->FloorMesh->GetBounds().BoxExtent.GetMin() < .1) return;
     const float Depth = Ceiling ? 20.f : 12.f;
-    // 拡大率（Scale）を3次元ベクトルとして作る。括弧内に並べる値を初期値として使う。
-    const FVector Scale(CellSize / (Bounds.BoxExtent.X * 2),
-        // この行では1セルの実寸（cm）（CellSize）をメッシュなどの外接範囲（Bounds）の外接Boxの半サイズのY成分と2の積で割った値を指定し、前後の行の計算・呼び出しへつなげる。
-        CellSize / (Bounds.BoxExtent.Y * 2),
-        // Depthをメッシュなどの外接範囲（Bounds）の外接Boxの半サイズのZ成分と2の積で割った値。
-        Depth / (Bounds.BoxExtent.Z * 2));
-    // 中央位置（Center）を、括弧内の値を使って3次元ベクトルとして初期化する。
     const FVector Center(Cell.X * CellSize, Cell.Y * CellSize, Height - Depth * .5f);
-    // 今回の配置データまたは対応表の1件（Entry）をISMのメッシュ・材質・衝突・配置設定として宣言する。
-    FCourtyardISMMesh Entry;
-    // 今回の配置データまたは対応表の1件（Entry）のメッシュ参照を、壁・床・通路の見た目の参照データ（Theme）の床に使うメッシュに設定する。
-    Entry.Mesh = Theme->FloorMesh;
-    // 今回の配置データまたは対応表の1件（Entry）のマテリアル一覧で、要素または対応関係を末尾へ追加する
-    Entry.Materials.Add(Material);
-    // 今回の配置データまたは対応表の1件（Entry）のローカル配置姿勢を設定する。
-    Entry.LocalTransform =
-        // 回転なしの床・天井姿勢を作り、メッシュ原点のずれを補正したうえで次行のActor姿勢と合成する。
-        FTransform(FRotator::ZeroRotator, Center - Bounds.Origin * Scale, Scale) *
-        // Actorの位置・回転・拡大率を取得する。
-        GetActorTransform();
-    // 同じ描画・衝突設定のメッシュをISMグループへまとめる
-    QueueMesh(Entry);
+    QueueMesh(MakeCourtyardSurface(Theme->FloorMesh, Material, GetActorTransform(),
+        Center, FVector(CellSize, CellSize, Depth)));
 }
 
 /** 配置データを検査し、導入通路との接続を反映して、描画用の各キューを準備する。 */
@@ -325,6 +309,27 @@ bool ACourtyardISMGenerator::RenderCourtyardISMPlan(const FCourtyardPlan& NewPla
     BuildStarted = FPlatformTime::Seconds();
     // 生成結果（Plan）を、今回描画する生成結果（NewPlan）に設定する。
     Plan = NewPlan;
+    // BPの通常生成と再試行のどちらでも、旧屋内用の薄い板壁を残さない。
+    // 部屋の所属・床の輪郭・トンネルは維持し、既存の外壁選択に渡す。
+    if (Plan.bOrganicLayout)
+    {
+        int32 Converted = 0;
+        for (auto& Node : Plan.Nodes)
+        {
+            if (Node.Kind == ECourtyardCellKind::Room)
+            {
+                Node.Kind = ECourtyardCellKind::Street;
+                ++Converted;
+            }
+        }
+        for (auto& Cell : Plan.Cells)
+        {
+            if (Cell.Kind == ECourtyardCellKind::Room)
+                Cell.Kind = ECourtyardCellKind::Street;
+        }
+        Plan.RoomAreas.Reset();
+        UE_LOG(LogTemp, Display, TEXT("COURTYARD_EXTERIOR seed=%d converted=%d"), Plan.Seed, Converted);
+    }
     // 部屋の中に閉じ込められた空白だけを埋める。外へ開くU字のくぼみは残す。
     const int32 FilledHoles = UCourtyardRoomShapes::FillEnclosedRoomHoles(Plan);
     const int32 ReshapedRooms = UCourtyardRoomShapes::RemovePlainRectangularRooms(Plan,
@@ -407,71 +412,78 @@ bool ACourtyardISMGenerator::RenderCourtyardISMPlan(const FCourtyardPlan& NewPla
     if(bGenerationFailed)return false;
     // セル幅の開口の両端を実際の通路幅まで狭める。
     QueueEntranceJambs();
+
+	// レベルのパスからモジュールを取得するための検索表
+	TMap<FSoftObjectPath, const FCourtyardISMModule*> ModuleLookup;
+
+	ModuleLookup.Reserve(ModuleCatalog->Modules.Num());
+
+	for (const auto& CatalogModule : ModuleCatalog->Modules)
+	{
+		// 同じパスが複数登録されていた場合は従来のFindByPredicateと同じく先頭を優先する
+		if (!ModuleLookup.Contains(CatalogModule.SourceLevel))
+		{
+			ModuleLookup.Add(CatalogModule.SourceLevel, &CatalogModule);
+		}
+	}
+
     for (const auto& Placement : ModulePlacements)
     {
         // 配置する1種類の部品データ（Module）を右辺から自動判定した型として用意し、
 		// レベルから抽出した配置部品のカタログ（ModuleCatalog）のModules.FindByPredicateで初期化する
-        const auto* Module = ModuleCatalog->Modules.FindByPredicate(
-            // ここから、並び替え条件や座標変換を返す小さな関数を定義する。引数はこの括弧で受け取る
-            [&](const FCourtyardISMModule& Item)
-            {
-                // Itemの元になった部品レベルの参照パスが配置する姿勢と部品情報（Placement）の配置する部品レベルで、
-				// 参照先アセットのパスを取得すると等しいを呼び出し元へ返す。
-                return Item.SourceLevel == Placement.Level.ToSoftObjectPath();
-            });
+		const auto* Module = ModuleLookup.FindRef(Placement.Level.ToSoftObjectPath());
+
         if (!Module)
         {
-            // PrototypeFail(を呼び出し元へ返す。
-            return PrototypeFail(
-                // "Module missing from prototype catalog: ") + Placement.Level.ToString(というUE文字列。
-                TEXT("Module missing from prototype catalog: ") + Placement.Level.ToString());
+			return PrototypeFail(TEXT("Module missing from prototype catalog: ") + Placement.Level.ToString());
         }
+
+		// このモジュールに位置・大きさに補正が必要かどうか調べる
+		const bool bNeedsAdjustment = !Placement.LocalAdjustment.Equals(FTransform::Identity);
+
+		// メッシュ・Actor・デカールで共通の座標変換を行う
+		const auto MakeWorldTransform = [&](const FTransform& LocalTransform) -> FTransform
+			{
+				if (!bNeedsAdjustment)
+				{
+					return LocalTransform * Placement.Transform;
+				}
+
+				// 補正が必要な場合は従来の行列の乗算順を維持する
+				return FTransform(
+					LocalTransform.ToMatrixWithScale() *
+					Placement.LocalAdjustment.ToMatrixWithScale() *
+					Placement.Transform.ToMatrixWithScale());
+			};
+
         for (const auto& Item : Module->Meshes)
         {
-            // 「「配置する姿勢と部品情報（Placement）のこの配置が直線トンネルかの識別」かつ
-			// 「((Placement.bHideStartArch && Item.bStartArch)」」、または次行の条件に当てはまる場合だけ実行
-            if (Placement.bPassage && ((Placement.bHideStartArch && Item.bStartArch) ||
-                                          // トンネルの奥アーチを隠す指定があり、そのメッシュが奥アーチ用なら描画対象から外す。
-                                          (Placement.bHideEndArch && Item.bEndArch)))
-            {
-                continue;
-            }
-            // 今回の配置データまたは対応表の1件（Entry）を右辺から自動判定した型として用意し、Itemで初期化する。
-            auto Entry = Item;
-            // 今回の配置データまたは対応表の1件（Entry）のローカル配置姿勢を、
-			// Itemのローカル配置姿勢と配置する姿勢と部品情報（Placement）の位置・回転・拡大率の積に設定する。
-            Entry.LocalTransform = Placement.LocalAdjustment.Equals(FTransform::Identity)
-                ? Item.LocalTransform * Placement.Transform
-                : FTransform(Item.LocalTransform.ToMatrixWithScale() *
-                    Placement.LocalAdjustment.ToMatrixWithScale() * Placement.Transform.ToMatrixWithScale());
-            // 同じ描画・衝突設定のメッシュをISMグループへまとめる
-            QueueMesh(Entry);
+			// トンネル連結時に不要となるアーチを除外する
+			if (Placement.bPassage &&
+				((Placement.bHideStartArch && Item.bStartArch) ||
+					(Placement.bHideEndArch && Item.bEndArch)))
+			{
+				continue;
+			}
+
+			auto Entry = Item;
+
+			Entry.LocalTransform = MakeWorldTransform(Item.LocalTransform);
+			QueueMesh(Entry);
         }
         for (const auto& Item : Module->Actors)
         {
-            // 今回の配置データまたは対応表の1件（Entry）を右辺から自動判定した型として用意し、Itemで初期化する。
-            auto Entry = Item;
-            // 今回の配置データまたは対応表の1件（Entry）のローカル配置姿勢を、
-			// Itemのローカル配置姿勢と配置する姿勢と部品情報（Placement）の位置・回転・拡大率の積に設定する。
-            Entry.LocalTransform = Placement.LocalAdjustment.Equals(FTransform::Identity)
-                ? Item.LocalTransform * Placement.Transform
-                : FTransform(Item.LocalTransform.ToMatrixWithScale() *
-                    Placement.LocalAdjustment.ToMatrixWithScale() * Placement.Transform.ToMatrixWithScale());
-            // Actorの生成待ち一覧（ActorQueue）で、要素または対応関係を末尾へ追加する
-            ActorQueue.Add(MoveTemp(Entry));
+			auto Entry = Item;
+
+			Entry.LocalTransform = MakeWorldTransform(Item.LocalTransform);
+			ActorQueue.Add(MoveTemp(Entry));
         }
         for (const auto& Item : Module->Decals)
         {
-            // 今回の配置データまたは対応表の1件（Entry）を右辺から自動判定した型として用意し、Itemで初期化する
-            auto Entry = Item;
-            // 今回の配置データまたは対応表の1件（Entry）のローカル配置姿勢を、
-			// Itemのローカル配置姿勢と配置する姿勢と部品情報（Placement）の位置・回転・拡大率の積に設定する
-            Entry.LocalTransform = Placement.LocalAdjustment.Equals(FTransform::Identity)
-                ? Item.LocalTransform * Placement.Transform
-                : FTransform(Item.LocalTransform.ToMatrixWithScale() *
-                    Placement.LocalAdjustment.ToMatrixWithScale() * Placement.Transform.ToMatrixWithScale());
-            // デカールの生成待ち一覧（DecalQueue）で、要素または対応関係を末尾へ追加する
-            DecalQueue.Add(MoveTemp(Entry));
+			auto Entry = Item;
+
+			Entry.LocalTransform = MakeWorldTransform(Item.LocalTransform);
+			DecalQueue.Add(MoveTemp(Entry));
         }
     }
     // 描画開始前の準備時間（ms）（PrototypePreparationMilliseconds）を、
@@ -505,7 +517,14 @@ void ACourtyardISMGenerator::BuildNextBatch()
     };
     // 追加したメッシュインスタンスの件数（Instances）に0を格納する。
 	// 生成するActorの件数または一覧（Actors）に0を格納する。生成するデカールの件数または一覧（Decals）に0を格納する。
-    int32 Instances = 0, Actors = 0, Decals = 0;
+	int32 Instances = 0;
+	int32 Actors	= 0;
+	int32 Decals	= 0;
+
+	// 同一フレーム内のISM追加処理で配列を再利用する
+	constexpr int32 InstanceBatchSize = 64;
+	TArray<FTransform> Batch;
+
     // 「「「次に描画するグループの添字（GroupIndex）が共通設定ごとのISM描画グループ一覧（Groups）で、
 	// 要素数を得るより小さい」かつ「追加したメッシュインスタンスの件数（Instances）が1フレームに追加する
 	// メッシュの上限数（MaxInstancesPerFrame）より小さい」」かつ「InBudget()」」が成り立つ間、続く文を繰り返す。
@@ -566,15 +585,15 @@ void ACourtyardISMGenerator::BuildNextBatch()
             Component->RegisterComponent();
             ++PrototypeISMComponents;
         }
-        // 対象の件数（Count）を符号付き32ビット整数として用意し、で初期化する。
-        const int32 Count =
-            // 1回の追加を最大64個・フレーム内の残り予算・グループの未追加件数のうち最小の件数に制限する。
-            FMath::Min3(64, MaxInstancesPerFrame - Instances, Group.Transforms.Num() - Group.Added);
-        // Batch（Batch）を配列として宣言する。
-        TArray<FTransform> Batch;
-        // Batchで、一覧の要素をまとめて追加する（引数：同じ設定でまとめる描画グループ（Group）の
-		// 配置姿勢一覧で、配列の先頭要素を指すポインターを取得すると同じ設定でまとめる描画グループ（Group）の
-		// 追加済み件数の和、対象の件数（Count）
+        // 対象の件数（Count）を符号付き32ビット整数として初期化する。
+		// 1回の追加を最大64個・フレーム内の残り予算・グループの未追加件数のうち最小の件数に制限する。
+        const int32 Count = 
+			FMath::Min3(InstanceBatchSize, MaxInstancesPerFrame - Instances, Group.Transforms.Num() - Group.Added);
+        
+		// 確保済みのメモリを維持したまま要素を空にする
+		Batch.Reset(InstanceBatchSize);
+
+        // Batchで、一覧の要素をまとめて追加する
         Batch.Append(Group.Transforms.GetData() + Group.Added, Count);
         // 同じ設定でまとめる描画グループの描画部品で、
 		// 複数の配置姿勢をまとめてISMへ追加する
@@ -632,25 +651,27 @@ void ACourtyardISMGenerator::BuildNextBatch()
         ApplyProperties(Actor, Entry.Properties);
         // 対象のActor（Actor）で、事前に参照を設定したActorの生成とConstructionを完了する
         Actor->FinishSpawning(Entry.LocalTransform);
-        for (const auto& Override : Entry.Components)
-        {
-            // Actorが持つコンポーネント一覧（Components）をTInlineComponentArray<UActorComponent*>として宣言する
-            TInlineComponentArray<UActorComponent*> Components;
-            // 対象のActor（Actor）で、Actorの部品一覧を取得する（引数：Actorが持つコンポーネント一覧（Components））
-            Actor->GetComponents(Components);
-            for (UActorComponent* Component : Components)
-            {
-                // 「対象のコンポーネント（Component）で、比較用の名前を取得するがOverrideの元の部品名と等しい」に
-				// 当てはまる場合だけ実行
-                if (Component->GetFName() == Override.ComponentName)
-                {
-                    // 保存された文字列の値を、対応するActorや部品のプロパティへ設定する
-                    ApplyProperties(Component, Override.Properties);
-                    // 対象のコンポーネント（Component）で、描画設定の変更をレンダラーへ反映するよう通知する。
-                    Component->MarkRenderStateDirty();
-                }
-            }
-        }
+
+		// 設定を変更するコンポーネントがある場合だけ取得
+		if (!Entry.Components.IsEmpty())
+		{
+			TInlineComponentArray<UActorComponent*> Components;
+			Actor->GetComponents(Components);
+
+			// 保存されている設定を対応する部品に反映
+			for (const auto& Override : Entry.Components)
+			{
+				for (UActorComponent* Component : Components)
+				{
+					if (!IsValid(Component)) { continue; }
+
+					if (Component->GetName() != Override.ComponentName) { continue; }
+
+					ApplyProperties(Component, Override.Properties);
+					Component->MarkRenderStateDirty();
+				}
+			}
+		}
         // 保存・計算した設定を、以下の呼び出しで同じ部品へまとめて反映する。
         Actor->SetActorHiddenInGame(Entry.bHidden);
         Actor->SetActorEnableCollision(Entry.bCollision);
@@ -784,7 +805,7 @@ void ACourtyardISMGenerator::PlanModules()
     // BPによる抽選は残し、壁・入口へ渡すIDだけを実際につながった空間単位へ統一する。
     const bool bHasSmallRooms = Plan.Nodes.ContainsByPredicate([](const FCourtyardNode& Node)
     { return Node.Size==FIntPoint(1,1)&&Node.FloorCells.Num()==1; });
-    const FCourtyardWallRegions Regions = (bSeparateWallStylesWithTunnels || bHasSmallRooms)
+    const FCourtyardWallRegions Regions = (Plan.bOrganicLayout || bSeparateWallStylesWithTunnels || bHasSmallRooms)
         ? CourtyardWallRegions::Build(Plan, EntranceCells,
             [this](const FCourtyardLink& Tunnel)
             { return ShouldUseDoubleTunnel(Tunnel.Cells[0], Tunnel.From, Tunnel.To); }) : FCourtyardWallRegions();
@@ -799,269 +820,149 @@ void ACourtyardISMGenerator::PlanModules()
     for (const auto& Pair : Regions.AddedTunnels)
         if (Pair.Value.Cells.Num() == 2 && Pair.Key == Pair.Value.Cells[0]) ++WallStyleDoubleTunnelCount;
     WallStyleAddedTunnelCount = Regions.AddedTunnels.Num();
+
     const auto StyleOwner = [&](FIntPoint Position, int32 OriginalNodeId)
     {
         const int32* Owner = WallStyleOwners.Find(Position);
         return Owner ? *Owner : OriginalNodeId;
     };
-
     ModulePlacements.Reset();
     TMap<FIntPoint,FCourtyardLink> GoalTunnels;
     const auto GoalRuns=GetGoalUTunnelRuns();
     GoalUTunnelCount=GoalRuns.Num();
     for (const auto& Run : GoalRuns)
         for (const auto Cell : Run.Cells) GoalTunnels.Add(Cell,Run);
-    // 床セルの一覧または索引（Cells）をキーで値を引く表として宣言する。
     TMap<FIntPoint, const FCourtyardCell*> Cells;
+
     for (const auto& C : Plan.Cells)
     {
-        // 床セルの一覧または索引（Cells）で、要素または対応関係を末尾へ追加する（引数：Cのセル座標、Cのアドレス）。
         Cells.Add(C.Position, &C);
     }
-    // 再現可能な乱数生成器（Random）を、括弧内の値を使って再現可能な乱数生成器として初期化する。
+
     FRandomStream Random(Plan.Seed ^ 0x31f7);
-    // 拡大率（Scale）を単精度の実数として用意し、1セルの実寸（cm）（CellSize）を400.fで割った値で初期化する。
     const float Scale = CellSize / 400.f;
-    // AddModule（AddModule）を、周囲の値を使って判定・計算する小さな関数として定義する。
+
     auto AddModule = [&](TSoftObjectPtr<UWorld> Level,
-                         // ローカル座標またはローカル姿勢（Local）を3次元ベクトルとして引数で受け取る。
                          FVector Local,
-                         // 水平回転（Yaw）を単精度の実数として引数で受け取る。
                          float Yaw,
-                         // 直線トンネルに使う部品レベル（Passage）を真偽値として用意し、falseで初期化する。
                          bool Passage = false,
-                         // HideStart（HideStart）を真偽値として用意し、falseで初期化する。
                          bool HideStart = false,
-                         // HideEnd（HideEnd）を真偽値として用意し、falseで初期化する。
                          bool HideEnd = false,
                          FTransform LocalAdjustment = FTransform::Identity)
     {
-        // P（P）を配置するレベル部品と姿勢として宣言する。
         FCourtyardModulePlacement P;
-        // Pの各項目を、以下で計算・取得した値へまとめて設定する。
         P.Level = Level;
         P.Transform = FTransform(FRotator(0, Yaw, 0), Local, FVector(Scale)) * GetActorTransform();
         P.bPassage = Passage;
         P.bHideStartArch = HideStart;
         P.bHideEndArch = HideEnd;
         P.LocalAdjustment = LocalAdjustment;
-        // 配置する部品と姿勢の一覧（ModulePlacements）で、要素または対応関係を末尾へ追加する
         ModulePlacements.Add(P);
     };
+
     // 外壁のローカル範囲はX=0、Y=-400～0。建物側が+X、道側が-Xになるよう回す。
-    // Boundary（Boundary）を、周囲の値を使って判定・計算する小さな関数として定義する。
+
     auto Boundary = [&](FIntPoint Cell, int32 Direction, TSoftObjectPtr<UWorld> Level)
     {
         if (IsValid(EntranceArea) && Direction == EntranceOutwardDirection &&
-            // この行では壁を開ける入口セルの集合（EntranceCells）で、
-			// 指定値が登録されているか調べる（引数：Cell）を指定し、前後の行の計算・呼び出しへつなげる。
             EntranceCells.Contains(Cell))
         {
             return;
         }
         if (!IsValid(EntranceArea) && IsValid(IntroCorridor) &&
-            // この行では従来の導入通路Actor（IntroCorridor）で、
-			// この壁境界が導入通路の開口か判定する（引数：Cell、四方向の番号（Direction））を指定し、
-			// 前後の行の計算・呼び出しへつなげる。
             IntroCorridor->IsEntranceBoundary(Cell, Direction))
         {
             return;
         }
-        // 「壁部品が自作導入エリアへ重なるか調べる
         const FTransform LocalAdjustment = BoundaryOverlapsEntrance(Cell, Direction, Level)
             ? FitEntranceModule(Level) : FTransform::Identity;
-        // 水平回転（Yaw）を単精度の実数として用意し、四方向の番号（Direction）と90.fの積で初期化する。
         const float Yaw = Direction * 90.f;
-        // 中央位置（Center）を3次元ベクトルとして作る。括弧内に並べる値を初期値として使う。
         const FVector Center(Cell.X * CellSize + CourtyardRenderSteps[Direction].X * CellSize * .5f,
-            // この行ではCellのY成分と1セルの実寸（cm）（CellSize）の積とCourtyardRenderStepsの
-			// 「四方向の番号（Direction）」に対応する要素のY成分と1セルの実寸（cm）（CellSize）
-			// の積との5fの積の和を指定し、前後の行の計算・呼び出しへつなげる。
             Cell.Y * CellSize + CourtyardRenderSteps[Direction].Y * CellSize * .5f,
-            // 境界に置く部品のローカルZ座標を0にし、床面を基準にする。
             0);
-        // 選んだ壁や出入口の部品を、補正した位置と回転で配置予定一覧へ追加する。
-		// Level, Centerから各軸の回転角を組み立てる（引数：0、水平回転（Yaw）、0）
-		// のRotateVector(FVector(0, -CellSize * .5f, 0)), Yawを引いた値。
         AddModule(Level, Center - FRotator(0, Yaw, 0).RotateVector(FVector(0, -CellSize * .5f, 0)),
             Yaw, false, false, false, LocalAdjustment);
     };
+
+    // 入口→出口の順で抽選する。順番を変えると同じSeedでも後続の壁が変わる。
+
+    const auto PlacePortal = [&](FIntPoint Cell, int32 Direction, int32 StyleNodeId)
+    {
+        const auto DefaultPortal = Theme->Portals[Random.RandRange(0, Theme->Portals.Num() - 1)];
+        Boundary(Cell, Direction, SelectPortalForNode(StyleNodeId, DefaultPortal));
+    };
+
+    const auto PlacePassage = [&](FIntPoint Position, const FCourtyardLink& Link)
+    {
+        const int32 Direction = Link.Direction;
+        const auto Step = CourtyardRenderSteps[Direction];
+        const auto* Start = Position == Link.Cells[0] ? Cells.FindChecked(Position - Step) : nullptr;
+        const auto* End = Position == Link.Cells.Last() ? Cells.FindChecked(Position + Step) : nullptr;
+        const bool StartPortal = Start && Start->Kind == ECourtyardCellKind::Street;
+        const bool EndPortal = End && End->Kind == ECourtyardCellKind::Street;
+        // 連結部分のアーチは隠し、道路側の端には部屋に合わせた接続口を置く。
+        const float Yaw = Direction * 90.f;
+        const FVector Center(Position.X * CellSize, Position.Y * CellSize, 0);
+        const FVector Offset = FRotator(0, Yaw, 0).RotateVector(FVector(CellSize * .5f, -CellSize * .5f, 0));
+        AddModule(Theme->Passage, Center - Offset, Yaw, true, !Start || StartPortal, !End || EndPortal);
+        if (StartPortal)
+            PlacePortal(Position - Step, Direction, StyleOwner(Position - Step, Start->NodeId));
+        if (EndPortal)
+            PlacePortal(Position + Step, (Direction + 2) % 4, StyleOwner(Position + Step, End->NodeId));
+    };
+
     for (const auto& C : Plan.Cells)
     {
-        // 「Cの床の種別がECourtyardCellKind::Tunnelと等しい」に当てはまる場合だけ実行
-        const FCourtyardLink* TunnelLink = C.Kind == ECourtyardCellKind::Tunnel
+        const FCourtyardLink* Tunnel = C.Kind == ECourtyardCellKind::Tunnel
             ? &Plan.Links[C.LinkId] : Regions.AddedTunnels.Find(C.Position);
-        // ゴールの平行な両脚だけを既存トンネルとして描く。接近路・横通路・ゴール床は残す。
-        if (!TunnelLink) TunnelLink=GoalTunnels.Find(C.Position);
-        if (TunnelLink)
+        if (!Tunnel) Tunnel = GoalTunnels.Find(C.Position);
+        if (Tunnel)
         {
-            // Link（Link）を右辺から自動判定した型として用意し、生成結果（Plan）のLinksの
-			// 「Cの接続ID」に対応する要素で初期化する
-            const auto& Link = *TunnelLink;
-            // First（First）にCのセル座標がLinkのセル列の「0」に対応する要素と等しいを格納する。
-			// Last（Last）にCのセル座標がLinkのセル列で、末尾の要素を取得すると等しいを格納する。
-            const bool First = C.Position == Link.Cells[0], Last = C.Position == Link.Cells.Last();
-            // RoadStart（RoadStart）を真偽値として用意し、で初期化する。
-            const bool RoadStart =
-                // トンネルの先頭セルから進行方向と逆へ1セル戻り、接続元の床種別を取得する。
-                Cells.FindChecked(Link.Cells[0] - CourtyardRenderSteps[Link.Direction])->Kind ==
-                // 接続元が屋外床なら、屋外同士のつながりとしてアーチの扱いを判断する。
-                ECourtyardCellKind::Street;
-            // RoadEnd（RoadEnd）を真偽値として用意し、で初期化する。
-            const bool RoadEnd =
-                // トンネルの末尾セルから進行方向へ1セル進み、接続先の床種別を取得する。
-                Cells.FindChecked(Link.Cells.Last() + CourtyardRenderSteps[Link.Direction])->Kind ==
-                // 接続先が屋外床なら、屋外同士のつながりとしてアーチの扱いを判断する。
-                ECourtyardCellKind::Street;
-            // 四方向の番号（Direction）を符号付き32ビット整数として用意し、Linkの方向番号で初期化する。
-            const int32 Direction = Link.Direction;
-            // 水平回転（Yaw）を単精度の実数として用意し、四方向の番号（Direction）と90.fの積で初期化する。
-            const float Yaw = Direction * 90.f;
-            // 中央位置（Center）を、括弧内の値を使って3次元ベクトルとして初期化する。
-            const FVector Center(C.Position.X * CellSize, C.Position.Y * CellSize, 0);
-            // テーマで指定された直線トンネル用の部品を、配置予定一覧へ追加する。
-            AddModule(Theme->Passage,
-                // トンネルの中央位置から、元の部品レベルの原点に合わせる分の補正を引く。
-                Center -
-                // この行では各軸の回転角を組み立てる（引数：0、水平回転（Yaw）、0）で、指定ベクトルを回転させる
-                FRotator(0, Yaw, 0).RotateVector(FVector(CellSize * .5f, -CellSize * .5f, 0)),
-                // この行では水平回転（Yaw）を指定し、前後の行の計算・呼び出しへつなげる。
-                Yaw,
-                // この行ではtrueを指定し、前後の行の計算・呼び出しへつなげる。
-                true,
-                // この行では「「First」が成立しない」または「RoadStart」を指定し、前後の行の計算・呼び出しへつなげる。
-                !First || RoadStart,	// 「Last」かつ「RoadEnd」。
-                !Last || RoadEnd);
-            // 「「First」かつ「RoadStart」」に当てはまる場合だけ、続く文を実行する。
-            if (First && RoadStart)
-            {
-				// トンネル手前側に接している部屋の床セル
-				const FIntPoint StartCell = Link.Cells[0] - CourtyardRenderSteps[Direction];
-
-				const FCourtyardCell* StartFloor = Cells.FindChecked(StartCell);
-
-				// 従来の入り口候補を選び、部屋タイプに合わせてBPで置き換える
-				const auto DefaultPortal = Theme->Portals[Random.RandRange(0, Theme->Portals.Num() - 1)];
-
-				const auto SelectedPortal = SelectPortalForNode(StyleOwner(StartCell, StartFloor->NodeId), DefaultPortal);
-
-				Boundary(StartCell, Direction, SelectedPortal);
-            }
-            // 「「Last」かつ「RoadEnd」」に当てはまる場合だけ、続く文を実行する。
-            if (Last && RoadEnd)
-            {
-				// トンネル奥川に接している部屋の床セル
-				const FIntPoint EndCell = Link.Cells.Last() + CourtyardRenderSteps[Direction];
-
-				const FCourtyardCell* EndFloor = Cells.FindChecked(EndCell);
-
-				// 奥川の部屋タイプで入り口を選ぶ
-				const auto DefaultPortal = Theme->Portals[Random.RandRange(0, Theme->Portals.Num() - 1)];
-
-				const auto SelectedPortal = SelectPortalForNode(StyleOwner(EndCell, EndFloor->NodeId), DefaultPortal);
-
-				// 0～3の方向番号を逆にする
-				Boundary(EndCell, (Direction + 2) % 4, SelectedPortal);
-            }
+            PlacePassage(C.Position, *Tunnel);
+            continue;
         }
-        // 前の条件が不成立で、さらに「Cの床の種別がECourtyardCellKind::Roomと異なる」に当てはまる場合だけ、続く文を実行する。
-        else if (C.Kind != ECourtyardCellKind::Room)
+        // 旧屋内形式は下の専用処理で囲う。ここでは屋外の外周だけを扱う。
+        if (C.Kind == ECourtyardCellKind::Room) continue;
+        const bool Single = Plan.Nodes.IsValidIndex(C.NodeId) &&
+            Plan.Nodes[C.NodeId].Size == FIntPoint(1, 1) &&
+            Plan.Nodes[C.NodeId].FloorCells.Num() == 1;
+        for (int32 D = 0; D < 4; ++D)
         {
-            for (int32 D = 0; D < 4; ++D)
+            if (const auto Neighbor = Cells.Find(C.Position + CourtyardRenderSteps[D]))
             {
-                // 「床セルの一覧または索引（Cells）で、指定値が登録されているか調べる（引数：Cのセル座標とCourtyardRenderStepsの「D」に対応する要素の和）」に当てはまる場合だけ、続く文を実行する。
-                if (const auto Neighbor = Cells.Find(C.Position + CourtyardRenderSteps[D]))
-                {
-                    const bool bSingleRoom = Plan.Nodes.IsValidIndex(C.NodeId) &&
-                        Plan.Nodes[C.NodeId].Size == FIntPoint(1, 1) &&
-                        Plan.Nodes[C.NodeId].FloorCells.Num() == 1;
-                    // 接続辺を丸ごと省かず、小部屋自身のLow開口モデルで四辺の輪郭を保つ。
-                    // 実トンネルの端には後段の共通処理が開口を置くため、二重配置を避ける。
-                    if (bSingleRoom && (*Neighbor)->Kind != ECourtyardCellKind::Tunnel &&
-                        !Regions.AddedTunnels.Contains((*Neighbor)->Position))
-                    {
-                        const auto DefaultPortal = Theme->Portals[Random.RandRange(0, Theme->Portals.Num() - 1)];
-                        Boundary(C.Position, D, SelectPortalForNode(C.NodeId, DefaultPortal));
-                    }
-                    continue;
-                }
-                // 配置する部品レベル（Level）を右辺から自動判定した型として用意し、で初期化する。
-                auto Level =
-                    // 現在セルが屋内部屋の床かどうかで、外周に使う壁部品を選ぶ。
-                    C.Kind == ECourtyardCellKind::Room
-                        // 屋内部屋なら、テーマの屋内用外壁・扉部品を選ぶ。
-						// : ThemeのFacadesの「再現可能な乱数生成器（Random）で、
-						// 指定範囲の整数をSeedに従って抽選する
-                        ? Theme->RoomFacade : Theme->Facades[Random.RandRange(0, Theme->Facades.Num() - 1)];
-                // 所属部屋を持たない細道は基本壁をそろえ、一部だけ別候補へ置き換える。
-                if (C.NodeId == INDEX_NONE && C.Kind == ECourtyardCellKind::Street)
-                    Level = SelectNarrowAlleyFacade(C.Position, D, Level);
-                // 部屋単位の壁タイプをBPで反映してから配置する
-				const auto SelectedFacade = SelectFacadeForNode(StyleOwner(C.Position, C.NodeId), Level);
-				Boundary(C.Position, D, SelectedFacade);
-
-				// このセルのこの方向の境界へ、選んだレベル部品または必要な薄い壁を計画する。
-                //Boundary(C.Position, D, Level);
+                // 小部屋の開口はトンネル側で用意されない場合だけ補う。
+                if (Single && (*Neighbor)->Kind != ECourtyardCellKind::Tunnel &&
+                    !Regions.AddedTunnels.Contains((*Neighbor)->Position))
+                    PlacePortal(C.Position, D, C.NodeId);
+                continue;
             }
+            auto Level = Theme->Facades[Random.RandRange(0, Theme->Facades.Num() - 1)];
+            if (C.NodeId == INDEX_NONE && C.Kind == ECourtyardCellKind::Street)
+                Level = SelectNarrowAlleyFacade(C.Position, D, Level);
+            Boundary(C.Position, D, SelectFacadeForNode(StyleOwner(C.Position, C.NodeId), Level));
         }
     }
-    // Box（Box）を、周囲の値を使って判定・計算する小さな関数として定義する。
+
+    if (Plan.RoomAreas.IsEmpty()) return;
     const auto Box = [&](FVector Center, FVector Size)
     {
-        // メッシュなどの外接範囲（Bounds）を右辺から自動判定した型として用意し、
-		// 壁・床・通路の見た目の参照データ（Theme）の床に使うメッシュで、メッシュの外接範囲を取得するで初期化する。
-        const auto Bounds = Theme->FloorMesh->GetBounds();
-        // MeshScale（MeshScale）を3次元ベクトルとして作る。括弧内に並べる値を初期値として使う。
-        FVector MeshScale(Size.X / (Bounds.BoxExtent.X * 2),
-            // この行では範囲の大きさ（Size）のY成分をメッシュなどの外接範囲（Bounds）
-			// の外接Boxの半サイズのY成分と2の積で割った値を指定し、前後の行の計算・呼び出しへつなげる。
-            Size.Y / (Bounds.BoxExtent.Y * 2),
-            // 範囲の大きさ（Size）のZ成分をメッシュなどの外接範囲（Bounds）の外接Boxの半サイズのZ成分と2の積で割った値。
-            Size.Z / (Bounds.BoxExtent.Z * 2));
-        // 今回の配置データまたは対応表の1件（Entry）をISMのメッシュ・材質・衝突・配置設定として宣言する。
-        FCourtyardISMMesh Entry;
-        // 今回の配置データまたは対応表の1件（Entry）のメッシュ参照を、
-		// 壁・床・通路の見た目の参照データ（Theme）の床に使うメッシュに設定する。
-        Entry.Mesh = Theme->FloorMesh;
-        // 今回の配置データまたは対応表の1件（Entry）のマテリアル一覧で、
-		// 要素または対応関係を末尾へ追加する（引数：壁・床・通路の見た目の参照データ（Theme）の天井の材質）。
-        Entry.Materials.Add(Theme->CeilingMaterial);
-        // 今回の配置データまたは対応表の1件（Entry）のローカル配置姿勢を、に設定する。
-        Entry.LocalTransform =
-            // 指定寸法に合わせた拡大率とメッシュ原点補正で姿勢を作り、次行の迷路Actor姿勢と合成する。
-            FTransform(FRotator::ZeroRotator, Center - Bounds.Origin * MeshScale, MeshScale) *
-            // Actorの位置・回転・拡大率を取得する。
-            GetActorTransform();
-        // 同じ描画・衝突設定のメッシュをISMグループへまとめる（引数：今回の配置データまたは対応表の1件（Entry））。
-        QueueMesh(Entry);
+        QueueMesh(MakeCourtyardSurface(Theme->FloorMesh, Theme->CeilingMaterial,
+            GetActorTransform(), Center, Size));
     };
-    // 高さ（Height）に350.fと拡大率（Scale）の積を格納する。DoorHeight（DoorHeight）に
-	// 260.fと拡大率（Scale）の積を格納する。Opening（Opening）に180.fと拡大率（Scale）の積を格納する。
     const float Height = 350.f * Scale, DoorHeight = 260.f * Scale, Opening = 180.f * Scale, Thickness = 16.f * Scale;
     for (const auto& Room : Plan.RoomAreas)
     {
-        // R（R）を長方形区画の位置と寸法として宣言する。
-        FCourtyardRoomSection R;
-        // Rの各項目を、以下で計算・取得した値へまとめて設定する。
-        R.Min = Room.Min;
-        R.Size = Room.Size;
-        for (int32 X = 0; X < R.Size.X; ++X)
+        for (int32 X = 0; X < Room.Size.X; ++X)
         {
-            for (int32 Y = 0; Y < R.Size.Y; ++Y)
+            for (int32 Y = 0; Y < Room.Size.Y; ++Y)
             {
                 for (int32 D = 0; D < 4; ++D)
                 {
-                    // P（P）にRの最小端と2次元の整数セル座標を組み立てる（引数：X、Y）の和を格納する。
-					// Q（Q）にPとCourtyardRenderStepsの「D」に対応する要素の和を格納する。
-                    const auto P = R.Min + FIntPoint(X, Y), Q = P + CourtyardRenderSteps[D];
-                    // 「「対象の部屋（Room）の実床セル一覧で、指定値が登録されているか調べる（引数：P）」が成立しない」
-					// に当てはまる場合だけ実行
+                    const auto P = Room.Min + FIntPoint(X, Y), Q = P + CourtyardRenderSteps[D];
                     if (!Room.FloorCells.Contains(P))
                     {
                         continue;
                     }
-                    // 「対象の部屋（Room）の実床セル一覧で、指定値が登録されているか調べる（引数：Q）」
-					// に当てはまる場合だけ実行
                     if (Room.FloorCells.Contains(Q))
                     {
                         continue;
@@ -1069,51 +970,27 @@ void ACourtyardISMGenerator::PlanModules()
                     bool Door = false;
                     for (int32 I = 0; I < Room.DoorCells.Num(); ++I)
                     {
-                        // Doorへ、「対象の部屋（Room）の扉を開ける室内セルの「I」に対応する要素がPと等しい」
-						// かつ「対象の部屋（Room）の各扉の外向き方向の「I」に対応する要素がDと等しい」
-						// とのビットORで該当するビットを残す。
                         Door |= Room.DoorCells[I] == P && Room.DoorDirections[I] == D;
                     }
-                    // 中央位置（Center）を3次元ベクトルとして作る。括弧内に並べる値を初期値として使う。
                     const FVector Center(
-                        // この行ではPのX成分と1セルの実寸（cm）（CellSize）の積とCourtyardRenderStepsの
-						// 「D」に対応する要素のX成分と1セルの実寸（cm）（CellSize）の積との5fの積の和を指定し、
-						// 前後の行の計算・呼び出しへつなげる。
                         P.X * CellSize + CourtyardRenderSteps[D].X * CellSize * .5f,
-                        // この行ではPのY成分と1セルの実寸（cm）（CellSize）の積とCourtyardRenderStepsの
-						// 「D」に対応する要素のY成分と1セルの実寸（cm）（CellSize）の積との5fの積の和を指定し、
-						// 前後の行の計算・呼び出しへつなげる。
                         P.Y * CellSize + CourtyardRenderSteps[D].Y * CellSize * .5f,
-                        // 屋内部屋の壁の基準中央を、まず床面のローカルZ=0で求める。
                         0);
-                    // 入口の幅方向（Tangent）を、括弧内の値を使って3次元ベクトルとして初期化する。
                     const FVector Tangent(-CourtyardRenderSteps[D].Y, CourtyardRenderSteps[D].X, 0);
-                    // Wall（Wall）を、周囲の値を使って判定・計算する小さな関数として定義する。
                     const auto Wall = [&](float Offset, float Length, float Z, float H)
                     {
-                        // 範囲の大きさ（Size）を3次元ベクトルとして用意し、
-						// Dを2で割った余りが0 ? FVector(Thickness, Length, H)と等しいで初期化する。
-						// この関数の役割：3次元の位置・方向・寸法を組み立てる。ここでは呼び出し方を宣言する。
                         FVector Size = D % 2 == 0 ? FVector(Thickness, Length, H) : FVector(Length, Thickness, H);
-                        // 壁の横方向のずれと中心高さを基準中央へ足し、指定寸法のBox状メッシュを配置する。
                         Box(Center + Tangent * Offset + FVector(0, 0, Z), Size);
                     };
                     if (!Door)
                     {
-                        // 開口がない境界では、幅1セル・指定された壁高の全面壁を作る。
                         Wall(0, CellSize, Height * .5f, Height);
                     }
-                    // 直前の条件に当てはまらなかった場合の処理へ進む。
                     else
                     {
-                        // 横方向または盤面の一辺（Side）を単精度の実数として用意し、
-						// 1セルの実寸（cm）（CellSize）からOpeningを引いた値との5fの積で初期化する。
                         const float Side = (CellSize - Opening) * .5f;
-                        // 開口の一方の端に、余った幅の半分をふさぐ扉脇の壁を作る。
                         Wall(-(Opening + Side) * .5f, Side, DoorHeight * .5f, DoorHeight);
-                        // 反対側の端にも同じ幅の扉脇の壁を作り、中央に開口を残す。
                         Wall((Opening + Side) * .5f, Side, DoorHeight * .5f, DoorHeight);
-                        // 扉の上から壁の上端までをふさぐ、上側の壁を作る。
                         Wall(0, CellSize, (Height + DoorHeight) * .5f, Height - DoorHeight);
                     }
                 }
@@ -1121,7 +998,6 @@ void ACourtyardISMGenerator::PlanModules()
         }
     }
 }
-
 /** プレイヤーと同寸法のカプセルで全床への通行を調べ、各床の支持も確認する。 */
 bool ACourtyardISMGenerator::ValidatePhysicalLayout()
 {
@@ -1449,7 +1325,11 @@ bool ACourtyardISMGenerator::GenerateOrganicCourtyard()
     // 「「部屋の塊と枝分かれする細道の配置データを作る
 	// （引数：生成設定（Settings）、配置用Seed（LayoutSeed）、
 	// 今回描画する生成結果（NewPlan）、失敗理由（Error））」が成立しない」に当てはまる場合だけ実行
-    if (!UCourtyardLayoutLibrary::BuildOrganicCourtyardPlan(Settings, LayoutSeed, NewPlan, Error))
+    // 再生成時にBPへ返すResultPlanにも屋内専用の部屋を作らない。
+    FCourtyardSettings OutdoorSettings = Settings;
+    OutdoorSettings.RoomChance = 0.f;
+    OutdoorSettings.MaxRooms = 0;
+    if (!UCourtyardLayoutLibrary::BuildOrganicCourtyardPlan(OutdoorSettings, LayoutSeed, NewPlan, Error))
     {
         // ISM生成を失敗状態にして移動制限と暗転を解除する
         return PrototypeFail(Error);
