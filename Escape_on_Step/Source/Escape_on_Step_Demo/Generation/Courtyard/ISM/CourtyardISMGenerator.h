@@ -239,6 +239,15 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Courtyard ISM|Tunnels", meta = (ClampMin = "0", ClampMax = "1"))
     float DoubleTunnelChance = 0.50f;
 
+    // 同じ壁面に同じ行き先の出口が並ぶ場合だけ、追加トンネルを見送る。
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Courtyard ISM|Tunnels")
+    bool bPreventDuplicateWallTunnels = true;
+
+    UFUNCTION(BlueprintPure, Category = "Courtyard ISM|Tunnels")
+    bool CanAddWallTunnel(const TArray<FCourtyardNode>& Rooms, const TArray<FCourtyardLink>& Links,
+        int32 FromRoomId, int32 ToRoomId, FIntPoint FromCell, FIntPoint ToCell, bool bCandidateValid) const;
+
+
     /** 小部屋の中心同士を離す目標距離。配置範囲内で可能な限り確保する。 */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Courtyard ISM|Small Rooms", meta = (ClampMin = "0", ClampMax = "20"))
     int32 SmallRoomMinimumSpacing = 6;

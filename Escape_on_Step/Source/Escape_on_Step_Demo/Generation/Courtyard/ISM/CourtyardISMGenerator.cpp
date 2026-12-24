@@ -1348,3 +1348,74 @@ bool ACourtyardISMGenerator::GenerateOrganicCourtyard()
     // 配置データを受け取りISMによる描画を開始する（引数：今回描画する生成結果（NewPlan））を呼び出し元へ返す
     return RenderCourtyardISMPlan(NewPlan);
 }
+
+namespace CourtyardWallTunnel
+{
+    // 既存通路の端が、候補と同じ連続した壁に開いているかを調べる。
+    // 部屋の端から外側へ1セル進んだ場所が、通路の先頭または末尾になる。
+    static bool SharesWall(const TArray<FIntPoint>& Floor, FIntPoint Mouth, FIntPoint Normal,
+        FIntPoint RouteEnd)
+    {
+        const FIntPoint OtherMouth = RouteEnd - Normal;
+        const FIntPoint Delta = OtherMouth - Mouth;
+        if (Delta.X * Normal.X + Delta.Y * Normal.Y != 0)
+        {
+            return false;
+        }
+
+        // L字・U字の切れ目や張り出しを越えたら、別の壁として扱う。
+        const FIntPoint Step(FMath::Sign(Delta.X), FMath::Sign(Delta.Y));
+        for (FIntPoint P = Mouth; ; P += Step)
+        {
+            if (!Floor.Contains(P) || Floor.Contains(P + Normal))
+            {
+                return false;
+            }
+            if (P == OtherMouth)
+            {
+                return true;
+            }
+        }
+    }
+
+    static bool IsDuplicate(const TArray<FCourtyardNode>& Rooms, const TArray<FCourtyardLink>& Links,
+        int32 From, int32 To, FIntPoint Start, FIntPoint End)
+    {
+        const FIntPoint Delta = End - Start;
+        if (!Rooms.IsValidIndex(From) || !Rooms.IsValidIndex(To) || (Delta.X == 0) == (Delta.Y == 0))
+        {
+            return false;
+        }
+
+        const FIntPoint Normal(FMath::Sign(Delta.X), FMath::Sign(Delta.Y));
+        for (const FCourtyardLink& Link : Links)
+        {
+            // 逆方向の探索でも同じ部屋ペアとみなす。別の行き先は制限しない。
+            const bool Forward = Link.From == From && Link.To == To;
+            const bool Reverse = Link.From == To && Link.To == From;
+            if ((!Forward && !Reverse) || Link.Cells.IsEmpty())
+            {
+                continue;
+            }
+
+            // 曲がった細道は入口と出口で方向が違うため、双方の実際の端を確認する。
+            for (const FIntPoint Tip : {Link.Cells[0], Link.Cells.Last()})
+            {
+                if (SharesWall(Rooms[From].FloorCells, Start, Normal, Tip) ||
+                    SharesWall(Rooms[To].FloorCells, End, Normal * -1, Tip))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+}
+
+bool ACourtyardISMGenerator::CanAddWallTunnel(const TArray<FCourtyardNode>& Rooms,
+    const TArray<FCourtyardLink>& Links, int32 FromRoomId, int32 ToRoomId,
+    FIntPoint FromCell, FIntPoint ToCell, bool bCandidateValid) const
+{
+    return bCandidateValid && (!bPreventDuplicateWallTunnels ||
+        !CourtyardWallTunnel::IsDuplicate(Rooms, Links, FromRoomId, ToRoomId, FromCell, ToCell));
+}
